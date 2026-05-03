@@ -1,0 +1,20 @@
+desc:Simple Meter
+slider1=0.63<0,1,0.01>Level
+
+@init
+pad = 16;
+
+@gfx
+gfx_set(0.06, 0.07, 0.09, 1);
+gfx_rect(0, 0, gfx_w, gfx_h);
+
+gfx_set(0.18, 0.20, 0.24, 1);
+gfx_rect(pad, gfx_h / 2 - 12, gfx_w - pad * 2, 24);
+
+gfx_set(0.16, 0.72, 0.44, 1);
+gfx_rect(pad, gfx_h / 2 - 12, (gfx_w - pad * 2) * slider1, 24);
+
+gfx_set(0.85, 0.90, 0.95, 1);
+gfx_rect(pad, pad, gfx_w - pad * 2, 2);
+gfx_line(pad, gfx_h - pad, gfx_w - pad, gfx_h - pad);
+gfx_circle(gfx_w * slider1, gfx_h / 2, 6, 1);
