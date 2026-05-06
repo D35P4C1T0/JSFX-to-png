@@ -2,10 +2,13 @@
 
 #include "png_writer.hpp"
 #include "text_renderer.hpp"
+#include "image_loader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <map>
@@ -19,8 +22,12 @@ namespace {
 
 struct SourceModel {
     std::string init;
+    std::string slider;
     std::string gfx;
     std::map<int, double> slider_defaults;
+    std::map<std::string, double> slider_alias_defaults;
+    std::map<int, std::string> slider_aliases;
+    std::map<int, std::string> filenames;
     std::uint32_t gfx_width = 0;
     std::uint32_t gfx_height = 0;
 };
@@ -55,19 +62,58 @@ std::string strip_line_comment(const std::string& line)
     return line;
 }
 
+std::string strip_block_comments(const std::string& source)
+{
+    std::string out;
+    out.reserve(source.size());
+    bool in_string = false;
+    bool in_block_comment = false;
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        const char c = source[i];
+        const char next = i + 1 < source.size() ? source[i + 1] : '\0';
+        if (in_block_comment) {
+            if (c == '*' && next == '/') {
+                out += ' ';
+                out += ' ';
+                ++i;
+                in_block_comment = false;
+            } else {
+                out += c == '\n' ? '\n' : ' ';
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = !in_string;
+            out += c;
+            continue;
+        }
+        if (!in_string && c == '/' && next == '*') {
+            out += ' ';
+            out += ' ';
+            ++i;
+            in_block_comment = true;
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
 SourceModel parse_source_model(const std::string& source)
 {
     SourceModel model;
-    enum class Section { header, init, gfx, other };
+    enum class Section { header, init, slider, gfx, other };
     Section section = Section::header;
 
-    std::istringstream input(source);
+    std::istringstream input(strip_block_comments(source));
     std::string line;
     while (std::getline(input, line)) {
         const std::string clean = trim(strip_line_comment(line));
         if (!clean.empty() && clean[0] == '@') {
             if (clean.rfind("@init", 0) == 0)
                 section = Section::init;
+            else if (clean.rfind("@slider", 0) == 0)
+                section = Section::slider;
             else if (clean.rfind("@gfx", 0) == 0) {
                 section = Section::gfx;
                 std::istringstream gfx_decl(clean.substr(4));
@@ -83,15 +129,42 @@ SourceModel parse_source_model(const std::string& source)
             continue;
         }
 
-        if (clean.rfind("slider", 0) == 0) {
-            const std::size_t colon = clean.find(':');
-            const std::size_t equals = clean.find('=');
-            if (colon != std::string::npos && equals != std::string::npos && equals < colon) {
+        if (clean.rfind("slider", 0) == 0 && clean.size() > 6 && std::isdigit(static_cast<unsigned char>(clean[6]))) {
+            std::size_t p = 6;
+            while (p < clean.size() && std::isdigit(static_cast<unsigned char>(clean[p])))
+                ++p;
+            std::string alias;
+            if (p < clean.size() && clean[p] == ':') {
+                const std::size_t alias_start = ++p;
+                while (p < clean.size() && (std::isalnum(static_cast<unsigned char>(clean[p])) || clean[p] == '_'))
+                    ++p;
+                alias = clean.substr(alias_start, p - alias_start);
+            }
+            if (p < clean.size() && clean[p] == '=') {
+                const std::size_t value_start = p + 1;
+                const std::size_t value_end = clean.find_first_of("<:", value_start);
                 try {
-                    int index = std::stoi(clean.substr(6, equals - 6));
-                    double value = std::stod(clean.substr(equals + 1, colon - equals - 1));
-                    if (index >= 1)
+                    int index = std::stoi(clean.substr(6, p - 6));
+                    double value = std::stod(clean.substr(value_start, value_end == std::string::npos ? std::string::npos : value_end - value_start));
+                    if (index >= 1) {
                         model.slider_defaults[index] = value;
+                        if (!alias.empty()) {
+                            model.slider_alias_defaults[alias] = value;
+                            model.slider_aliases[index] = alias;
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        if (clean.rfind("filename:", 0) == 0) {
+            const std::size_t comma = clean.find(',');
+            if (comma != std::string::npos) {
+                try {
+                    const int index = std::stoi(clean.substr(9, comma - 9));
+                    const std::string path = trim(clean.substr(comma + 1));
+                    if (index >= 0 && !path.empty())
+                        model.filenames[index] = path;
                 } catch (...) {
                 }
             }
@@ -99,6 +172,8 @@ SourceModel parse_source_model(const std::string& source)
 
         if (section == Section::init)
             model.init += line + '\n';
+        else if (section == Section::slider)
+            model.slider += line + '\n';
         else if (section == Section::gfx)
             model.gfx += line + '\n';
     }
@@ -116,6 +191,13 @@ enum class TokenKind {
     star,
     slash,
     percent,
+    amp,
+    pipe,
+    caret,
+    shift_left,
+    shift_right,
+    tilde,
+    bang,
     equal,
     less,
     greater,
@@ -127,6 +209,8 @@ enum class TokenKind {
     colon,
     lparen,
     rparen,
+    lbracket,
+    rbracket,
     comma,
     semicolon
 };
@@ -135,6 +219,8 @@ struct Token {
     TokenKind kind = TokenKind::end;
     std::string text;
     double number = 0.0;
+    std::size_t start = 0;
+    std::size_t end = 0;
 };
 
 class Lexer {
@@ -147,8 +233,9 @@ public:
     Token next()
     {
         skip_space();
+        const std::size_t start = pos_;
         if (pos_ >= text_.size())
-            return {};
+            return {TokenKind::end, {}, 0.0, pos_, pos_};
 
         const char c = text_[pos_];
         if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') {
@@ -163,7 +250,7 @@ public:
                 ++pos_;
             }
             std::string value = text_.substr(start, pos_ - start);
-            return {TokenKind::number, value, std::stod(value)};
+            return {TokenKind::number, value, std::stod(value), start, pos_};
         }
 
         if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '#') {
@@ -174,7 +261,7 @@ public:
                     break;
                 ++pos_;
             }
-            return {TokenKind::ident, text_.substr(start, pos_ - start), 0.0};
+            return {TokenKind::ident, text_.substr(start, pos_ - start), 0.0, start, pos_};
         }
 
         if (c == '"') {
@@ -184,39 +271,54 @@ public:
             std::string value = text_.substr(start, pos_ - start);
             if (pos_ < text_.size())
                 ++pos_;
-            return {TokenKind::string_lit, value, 0.0};
+            return {TokenKind::string_lit, value, 0.0, start, pos_};
         }
 
         ++pos_;
         switch (c) {
-        case '+': return {TokenKind::plus, "+", 0.0};
-        case '-': return {TokenKind::minus, "-", 0.0};
-        case '*': return {TokenKind::star, "*", 0.0};
-        case '/': return {TokenKind::slash, "/", 0.0};
-        case '%': return {TokenKind::percent, "%", 0.0};
-        case '(': return {TokenKind::lparen, "(", 0.0};
-        case ')': return {TokenKind::rparen, ")", 0.0};
-        case ',': return {TokenKind::comma, ",", 0.0};
-        case ';': return {TokenKind::semicolon, ";", 0.0};
-        case '?': return {TokenKind::question, "?", 0.0};
-        case ':': return {TokenKind::colon, ":", 0.0};
+        case '+': return {TokenKind::plus, "+", 0.0, start, pos_};
+        case '-': return {TokenKind::minus, "-", 0.0, start, pos_};
+        case '*': return {TokenKind::star, "*", 0.0, start, pos_};
+        case '/': return {TokenKind::slash, "/", 0.0, start, pos_};
+        case '%': return {TokenKind::percent, "%", 0.0, start, pos_};
+        case '&':
+            match('&');
+            return {TokenKind::amp, "&", 0.0, start, pos_};
+        case '|':
+            match('|');
+            return {TokenKind::pipe, "|", 0.0, start, pos_};
+        case '^': return {TokenKind::caret, "^", 0.0, start, pos_};
+        case '~': return {TokenKind::tilde, "~", 0.0, start, pos_};
+        case '(': return {TokenKind::lparen, "(", 0.0, start, pos_};
+        case ')': return {TokenKind::rparen, ")", 0.0, start, pos_};
+        case '[': return {TokenKind::lbracket, "[", 0.0, start, pos_};
+        case ']': return {TokenKind::rbracket, "]", 0.0, start, pos_};
+        case ',': return {TokenKind::comma, ",", 0.0, start, pos_};
+        case ';': return {TokenKind::semicolon, ";", 0.0, start, pos_};
+        case '?': return {TokenKind::question, "?", 0.0, start, pos_};
+        case ':': return {TokenKind::colon, ":", 0.0, start, pos_};
         case '<':
-            if (match('=')) return {TokenKind::less_equal, "<=", 0.0};
-            return {TokenKind::less, "<", 0.0};
+            if (match('<')) return {TokenKind::shift_left, "<<", 0.0, start, pos_};
+            if (match('=')) return {TokenKind::less_equal, "<=", 0.0, start, pos_};
+            return {TokenKind::less, "<", 0.0, start, pos_};
         case '>':
-            if (match('=')) return {TokenKind::greater_equal, ">=", 0.0};
-            return {TokenKind::greater, ">", 0.0};
+            if (match('>')) return {TokenKind::shift_right, ">>", 0.0, start, pos_};
+            if (match('=')) return {TokenKind::greater_equal, ">=", 0.0, start, pos_};
+            return {TokenKind::greater, ">", 0.0, start, pos_};
         case '=':
-            if (match('=')) return {TokenKind::equal_equal, "==", 0.0};
-            return {TokenKind::equal, "=", 0.0};
+            if (match('=')) return {TokenKind::equal_equal, "==", 0.0, start, pos_};
+            return {TokenKind::equal, "=", 0.0, start, pos_};
         case '!':
-            if (match('=')) return {TokenKind::not_equal, "!=", 0.0};
-            break;
+            if (match('=')) return {TokenKind::not_equal, "!=", 0.0, start, pos_};
+            return {TokenKind::bang, "!", 0.0, start, pos_};
         default:
             break;
         }
         return next();
     }
+
+    const std::string& text() const { return text_; }
+    void set_pos(std::size_t pos) { pos_ = std::min(pos, text_.size()); }
 
 private:
     bool match(char c)
@@ -250,8 +352,10 @@ private:
 
 struct State {
     Image image;
+    std::map<int, Image> images;
     std::map<std::string, double> vars;
     std::map<std::string, std::string> strings;
+    std::map<int, std::string> slider_aliases;
     double r = 1.0;
     double g = 1.0;
     double b = 1.0;
@@ -270,6 +374,11 @@ std::uint8_t byte_from_unit(double value)
     return static_cast<std::uint8_t>(std::clamp(std::lround(value * 255.0), 0l, 255l));
 }
 
+int round_to_int(double value)
+{
+    return static_cast<int>(std::lround(value));
+}
+
 void blend_pixel(State& state, int x, int y)
 {
     if (x < 0 || y < 0 || x >= static_cast<int>(state.image.width) || y >= static_cast<int>(state.image.height))
@@ -281,6 +390,14 @@ void blend_pixel(State& state, int x, int y)
     pixel[1] = static_cast<std::uint8_t>(byte_from_unit(state.g) * alpha + pixel[1] * inv);
     pixel[2] = static_cast<std::uint8_t>(byte_from_unit(state.b) * alpha + pixel[2] * inv);
     pixel[3] = 255;
+}
+
+std::array<double, 3> get_pixel_rgb(const State& state, int x, int y)
+{
+    if (x < 0 || y < 0 || x >= static_cast<int>(state.image.width) || y >= static_cast<int>(state.image.height))
+        return {0.0, 0.0, 0.0};
+    const auto* pixel = state.image.rgba.data() + (static_cast<std::size_t>(y) * state.image.width + static_cast<std::size_t>(x)) * 4;
+    return {pixel[0] / 255.0, pixel[1] / 255.0, pixel[2] / 255.0};
 }
 
 void fill_rect(State& state, int x, int y, int w, int h)
@@ -298,6 +415,111 @@ void fill_rect(State& state, int x, int y, int w, int h)
     for (int py = std::max(0, y); py < y2; ++py)
         for (int px = std::max(0, x); px < x2; ++px)
             blend_pixel(state, px, py);
+}
+
+void grad_rect(State& state, int x, int y, int w, int h, double r, double g, double b, double a,
+    double drdx, double dgdx, double dbdx, double dadx, double drdy, double dgdy, double dbdy, double dady)
+{
+    const double old_r = state.r;
+    const double old_g = state.g;
+    const double old_b = state.b;
+    const double old_a = state.a;
+    if (w < 0) {
+        x += w;
+        w = -w;
+    }
+    if (h < 0) {
+        y += h;
+        h = -h;
+    }
+    const int x2 = std::min<int>(x + w, state.image.width);
+    const int y2 = std::min<int>(y + h, state.image.height);
+    for (int py = std::max(0, y); py < y2; ++py) {
+        for (int px = std::max(0, x); px < x2; ++px) {
+            const double ox = px - x;
+            const double oy = py - y;
+            state.r = r + drdx * ox + drdy * oy;
+            state.g = g + dgdx * ox + dgdy * oy;
+            state.b = b + dbdx * ox + dbdy * oy;
+            state.a = a + dadx * ox + dady * oy;
+            blend_pixel(state, px, py);
+        }
+    }
+    state.r = old_r;
+    state.g = old_g;
+    state.b = old_b;
+    state.a = old_a;
+}
+
+void muladd_rect(State& state, int x, int y, int w, int h,
+    double mr, double mg, double mb, double ma, double ar, double ag, double ab, double aa)
+{
+    if (w < 0) {
+        x += w;
+        w = -w;
+    }
+    if (h < 0) {
+        y += h;
+        h = -h;
+    }
+    const int x2 = std::min<int>(x + w, state.image.width);
+    const int y2 = std::min<int>(y + h, state.image.height);
+    for (int py = std::max(0, y); py < y2; ++py) {
+        for (int px = std::max(0, x); px < x2; ++px) {
+            auto* pixel = state.image.rgba.data() + (static_cast<std::size_t>(py) * state.image.width + static_cast<std::size_t>(px)) * 4;
+            pixel[0] = byte_from_unit(pixel[0] / 255.0 * mr + ar);
+            pixel[1] = byte_from_unit(pixel[1] / 255.0 * mg + ag);
+            pixel[2] = byte_from_unit(pixel[2] / 255.0 * mb + ab);
+            pixel[3] = byte_from_unit(pixel[3] / 255.0 * ma + aa);
+        }
+    }
+}
+
+void blit_image(State& state, const Image& src, int dst_x, int dst_y, double scale, int src_x, int src_y, int src_w, int src_h)
+{
+    if (src.rgba.empty() || src.width == 0 || src.height == 0)
+        return;
+    if (scale == 0.0)
+        return;
+    if (src_w == 0)
+        src_w = static_cast<int>(src.width);
+    if (src_h == 0)
+        src_h = static_cast<int>(src.height);
+    if (src_w < 0) {
+        src_x += src_w;
+        src_w = -src_w;
+    }
+    if (src_h < 0) {
+        src_y += src_h;
+        src_h = -src_h;
+    }
+    const int out_w = std::max(1, round_to_int(src_w * std::abs(scale)));
+    const int out_h = std::max(1, round_to_int(src_h * std::abs(scale)));
+    const double alpha = std::clamp(state.a, 0.0, 1.0);
+    for (int y = 0; y < out_h; ++y) {
+        const int sy = src_y + std::clamp(static_cast<int>(y / std::abs(scale)), 0, src_h - 1);
+        if (sy < 0 || sy >= static_cast<int>(src.height))
+            continue;
+        const int dy = dst_y + y;
+        if (dy < 0 || dy >= static_cast<int>(state.image.height))
+            continue;
+        for (int x = 0; x < out_w; ++x) {
+            const int sx = src_x + std::clamp(static_cast<int>(x / std::abs(scale)), 0, src_w - 1);
+            if (sx < 0 || sx >= static_cast<int>(src.width))
+                continue;
+            const int dx = dst_x + x;
+            if (dx < 0 || dx >= static_cast<int>(state.image.width))
+                continue;
+            const auto* sp = src.rgba.data() + (static_cast<std::size_t>(sy) * src.width + static_cast<std::size_t>(sx)) * 4;
+            auto* dp = state.image.rgba.data() + (static_cast<std::size_t>(dy) * state.image.width + static_cast<std::size_t>(dx)) * 4;
+            const double sa = sp[3] / 255.0 * alpha;
+            const double inv = 1.0 - sa;
+            dp[0] = static_cast<std::uint8_t>(sp[0] * sa + dp[0] * inv);
+            dp[1] = static_cast<std::uint8_t>(sp[1] * sa + dp[1] * inv);
+            dp[2] = static_cast<std::uint8_t>(sp[2] * sa + dp[2] * inv);
+            dp[3] = static_cast<std::uint8_t>(255.0 * (sa + dp[3] / 255.0 * inv));
+        }
+    }
 }
 
 void stroke_rect(State& state, int x, int y, int w, int h)
@@ -348,11 +570,96 @@ void circle(State& state, int cx, int cy, int radius, bool filled)
     }
 }
 
+void triangle(State& state, int x1, int y1, int x2, int y2, int x3, int y3, bool filled)
+{
+    if (!filled) {
+        line(state, x1, y1, x2, y2);
+        line(state, x2, y2, x3, y3);
+        line(state, x3, y3, x1, y1);
+        return;
+    }
+    const int min_x = std::min({x1, x2, x3});
+    const int max_x = std::max({x1, x2, x3});
+    const int min_y = std::min({y1, y2, y3});
+    const int max_y = std::max({y1, y2, y3});
+    const auto edge = [](int ax, int ay, int bx, int by, int px, int py) {
+        return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+    };
+    for (int y = min_y; y <= max_y; ++y) {
+        for (int x = min_x; x <= max_x; ++x) {
+            const int a = edge(x1, y1, x2, y2, x, y);
+            const int b = edge(x2, y2, x3, y3, x, y);
+            const int c = edge(x3, y3, x1, y1, x, y);
+            if ((a >= 0 && b >= 0 && c >= 0) || (a <= 0 && b <= 0 && c <= 0))
+                blend_pixel(state, x, y);
+        }
+    }
+}
+
+void round_rect(State& state, int x, int y, int w, int h, int radius, bool filled)
+{
+    radius = std::max(0, std::min(radius, std::min(std::abs(w), std::abs(h)) / 2));
+    if (radius == 0) {
+        if (filled)
+            fill_rect(state, x, y, w, h);
+        else
+            stroke_rect(state, x, y, w, h);
+        return;
+    }
+    auto contains = [&](int px, int py, int inset) {
+        const int left = x + inset;
+        const int top = y + inset;
+        const int right = x + w - 1 - inset;
+        const int bottom = y + h - 1 - inset;
+        const int r = std::max(0, radius - inset);
+        if (px < left || px > right || py < top || py > bottom)
+            return false;
+        const int cx = px < left + r ? left + r : (px > right - r ? right - r : px);
+        const int cy = py < top + r ? top + r : (py > bottom - r ? bottom - r : py);
+        const int dx = px - cx;
+        const int dy = py - cy;
+        return dx * dx + dy * dy <= r * r;
+    };
+    for (int py = y; py < y + h; ++py) {
+        for (int px = x; px < x + w; ++px) {
+            if (!contains(px, py, 0))
+                continue;
+            if (filled || !contains(px, py, 1))
+                blend_pixel(state, px, py);
+        }
+    }
+}
+
+void arc(State& state, int cx, int cy, int radius, double start, double end)
+{
+    const int steps = std::max(12, static_cast<int>(std::abs(end - start) * radius));
+    int prev_x = cx + static_cast<int>(std::lround(std::cos(start) * radius));
+    int prev_y = cy + static_cast<int>(std::lround(std::sin(start) * radius));
+    for (int i = 1; i <= steps; ++i) {
+        const double t = start + (end - start) * (static_cast<double>(i) / steps);
+        const int x = cx + static_cast<int>(std::lround(std::cos(t) * radius));
+        const int y = cy + static_cast<int>(std::lround(std::sin(t) * radius));
+        line(state, prev_x, prev_y, x, y);
+        prev_x = x;
+        prev_y = y;
+    }
+}
+
 class Executor {
 public:
     explicit Executor(State& state)
         : state_(state)
     {
+    }
+
+    void register_functions(const std::string& code)
+    {
+        (void)extract_functions(code);
+    }
+
+    bool has_function(const std::string& name) const
+    {
+        return functions_.find(name) != functions_.end();
     }
 
     void run(const std::string& code)
@@ -412,6 +719,55 @@ private:
                 names.push_back(item);
         }
         return names;
+    }
+
+    static bool simple_expression_body(std::string body)
+    {
+        body = trim(std::move(body));
+        while (!body.empty() && body.back() == ';')
+            body.pop_back();
+        body = trim(std::move(body));
+        if (body.empty())
+            return false;
+        int depth = 0;
+        bool in_string = false;
+        for (std::size_t i = 0; i < body.size(); ++i) {
+            const char c = body[i];
+            if (c == '"') {
+                in_string = !in_string;
+                continue;
+            }
+            if (in_string)
+                continue;
+            if (c == '(' || c == '[')
+                ++depth;
+            else if ((c == ')' || c == ']') && depth > 0)
+                --depth;
+            else if (depth == 0 && c == ';')
+                return false;
+            else if (depth == 0 && c == '=') {
+                const char prev = i > 0 ? body[i - 1] : '\0';
+                const char next = i + 1 < body.size() ? body[i + 1] : '\0';
+                if (prev != '<' && prev != '>' && prev != '!' && prev != '=' && next != '=')
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    double eval_inline_expression(std::string code)
+    {
+        code = trim(std::move(code));
+        while (!code.empty() && code.back() == ';')
+            code.pop_back();
+        auto saved = std::move(lexer_);
+        const Token saved_token = token_;
+        lexer_ = std::make_unique<Lexer>(code);
+        next();
+        const double value = expression();
+        lexer_ = std::move(saved);
+        token_ = saved_token;
+        return value;
     }
 
     std::string extract_functions(const std::string& code)
@@ -487,10 +843,54 @@ private:
         return true;
     }
 
+    static bool is_comparison(TokenKind kind)
+    {
+        return kind == TokenKind::less || kind == TokenKind::greater || kind == TokenKind::less_equal
+            || kind == TokenKind::greater_equal || kind == TokenKind::equal_equal || kind == TokenKind::not_equal;
+    }
+
+    static double compare_values(double lhs, TokenKind op, double rhs)
+    {
+        switch (op) {
+        case TokenKind::less: return lhs < rhs ? 1.0 : 0.0;
+        case TokenKind::greater: return lhs > rhs ? 1.0 : 0.0;
+        case TokenKind::less_equal: return lhs <= rhs ? 1.0 : 0.0;
+        case TokenKind::greater_equal: return lhs >= rhs ? 1.0 : 0.0;
+        case TokenKind::equal_equal: return lhs == rhs ? 1.0 : 0.0;
+        case TokenKind::not_equal: return lhs != rhs ? 1.0 : 0.0;
+        default: return 0.0;
+        }
+    }
+
+    void ternary_statement(double cond)
+    {
+        while (token_.kind != TokenKind::question && token_.kind != TokenKind::semicolon
+            && token_.kind != TokenKind::colon && token_.kind != TokenKind::end)
+            next();
+        if (accept(TokenKind::question)) {
+            if (cond != 0.0) {
+                statement();
+                if (accept(TokenKind::colon))
+                    skip_statement();
+            } else {
+                skip_statement();
+                if (accept(TokenKind::colon))
+                    statement();
+            }
+        }
+    }
+
     void statement()
     {
-        if (accept(TokenKind::lparen))
+        if (accept(TokenKind::lparen)) {
+            while (token_.kind != TokenKind::rparen && token_.kind != TokenKind::end) {
+                statement();
+                if (token_.kind == TokenKind::semicolon)
+                    next();
+            }
+            accept(TokenKind::rparen);
             return;
+        }
         if (accept(TokenKind::rparen))
             return;
         if (token_.kind != TokenKind::ident) {
@@ -500,51 +900,35 @@ private:
 
         const std::string name = token_.text;
         next();
+        if (name == "loop" && accept(TokenKind::lparen)) {
+            loop_statement();
+            return;
+        }
+        if (name == "while" && accept(TokenKind::lparen)) {
+            while_statement();
+            return;
+        }
+        const std::string target = variable_key(name);
         if (token_.kind == TokenKind::plus || token_.kind == TokenKind::minus) {
             const TokenKind op = token_.kind;
             next();
             if (accept(TokenKind::equal)) {
                 const double rhs = expression();
-                state_.vars[name] = value_of(name) + (op == TokenKind::plus ? rhs : -rhs);
+                state_.vars[target] = value_of(target) + (op == TokenKind::plus ? rhs : -rhs);
                 sync_color_from_vars();
                 return;
             }
         }
-        if (token_.kind == TokenKind::less || token_.kind == TokenKind::greater
-            || token_.kind == TokenKind::less_equal || token_.kind == TokenKind::greater_equal
-            || token_.kind == TokenKind::equal_equal || token_.kind == TokenKind::not_equal) {
+        if (is_comparison(token_.kind)) {
             const TokenKind op = token_.kind;
             next();
-            const double lhs = value_of(name);
+            const double lhs = value_of(target);
             const double rhs = additive();
-            double cond = 0.0;
-            switch (op) {
-            case TokenKind::less: cond = lhs < rhs ? 1.0 : 0.0; break;
-            case TokenKind::greater: cond = lhs > rhs ? 1.0 : 0.0; break;
-            case TokenKind::less_equal: cond = lhs <= rhs ? 1.0 : 0.0; break;
-            case TokenKind::greater_equal: cond = lhs >= rhs ? 1.0 : 0.0; break;
-            case TokenKind::equal_equal: cond = lhs == rhs ? 1.0 : 0.0; break;
-            case TokenKind::not_equal: cond = lhs != rhs ? 1.0 : 0.0; break;
-            default: break;
-            }
-            while (token_.kind != TokenKind::question && token_.kind != TokenKind::semicolon
-                && token_.kind != TokenKind::colon && token_.kind != TokenKind::end)
-                next();
-            if (accept(TokenKind::question)) {
-                if (cond != 0.0) {
-                    statement();
-                    if (accept(TokenKind::colon))
-                        skip_statement();
-                } else {
-                    skip_statement();
-                    if (accept(TokenKind::colon))
-                        statement();
-                }
-            }
+            ternary_statement(compare_values(lhs, op, rhs));
             return;
         }
         if (token_.kind == TokenKind::question) {
-            const bool cond = value_of(name) != 0.0;
+            const bool cond = value_of(target) != 0.0;
             next();
             if (cond) {
                 statement();
@@ -558,7 +942,7 @@ private:
             return;
         }
         if (accept(TokenKind::equal)) {
-            assign(name);
+            assign(target);
             return;
         }
         if (accept(TokenKind::lparen)) {
@@ -569,6 +953,25 @@ private:
                 } while (accept(TokenKind::comma));
             }
             accept(TokenKind::rparen);
+            if (name == "slider" && accept(TokenKind::equal)) {
+                const int idx = args.empty() ? 0 : static_cast<int>(std::lround(args[0].number));
+                const double value = expression();
+                if (idx > 0) {
+                    state_.vars["slider" + std::to_string(idx)] = value;
+                    auto alias = state_.slider_aliases.find(idx);
+                    if (alias != state_.slider_aliases.end())
+                        state_.vars[alias->second] = value;
+                }
+                return;
+            }
+            if (is_comparison(token_.kind)) {
+                const double lhs = function(name, numbers(args));
+                const TokenKind op = token_.kind;
+                next();
+                const double rhs = additive();
+                ternary_statement(compare_values(lhs, op, rhs));
+                return;
+            }
             if (token_.kind == TokenKind::question) {
                 const bool cond = function(name, numbers(args)) != 0.0;
                 next();
@@ -595,7 +998,7 @@ private:
             return;
         }
 
-        const double value = comparison();
+        const double value = bitwise_or();
         if (accept(TokenKind::question)) {
             const std::string when_true = string_expression();
             std::string when_false;
@@ -607,6 +1010,95 @@ private:
 
         state_.vars[name] = value;
         sync_color_from_vars();
+    }
+
+    std::string variable_key(const std::string& name)
+    {
+        if (!accept(TokenKind::lbracket))
+            return name;
+        const double index = expression();
+        accept(TokenKind::rbracket);
+        return name + "[" + std::to_string(static_cast<long long>(std::llround(index))) + "]";
+    }
+
+    std::string capture_until_current_call_end()
+    {
+        const std::string& text = lexer_->text();
+        const std::size_t body_start = token_.start;
+        std::size_t pos = body_start;
+        int depth = 0;
+        bool in_string = false;
+        for (; pos < text.size(); ++pos) {
+            const char c = text[pos];
+            if (c == '"') {
+                in_string = !in_string;
+                continue;
+            }
+            if (in_string)
+                continue;
+            if (c == '(' || c == '[') {
+                ++depth;
+            } else if (c == ')' || c == ']') {
+                if (depth == 0 && c == ')')
+                    break;
+                if (depth > 0)
+                    --depth;
+            }
+        }
+        const std::string body = pos > body_start ? text.substr(body_start, pos - body_start) : std::string();
+        lexer_->set_pos(pos < text.size() ? pos + 1 : pos);
+        next();
+        return body;
+    }
+
+    void run_inline_code(const std::string& code)
+    {
+        auto saved = std::move(lexer_);
+        const Token saved_token = token_;
+        lexer_ = std::make_unique<Lexer>(code);
+        next();
+        while (token_.kind != TokenKind::end) {
+            statement();
+            if (token_.kind == TokenKind::semicolon)
+                next();
+        }
+        lexer_ = std::move(saved);
+        token_ = saved_token;
+    }
+
+    void loop_statement()
+    {
+        const int count = std::clamp(static_cast<int>(std::llround(expression())), 0, 100000);
+        accept(TokenKind::comma);
+        const std::string body = capture_until_current_call_end();
+        for (int i = 0; i < count; ++i)
+            run_inline_code(body);
+    }
+
+    void while_statement()
+    {
+        const std::string& text = lexer_->text();
+        const std::size_t condition_start = token_.start;
+        (void)expression();
+        const std::size_t condition_end = token_.start;
+        if (!accept(TokenKind::rparen))
+            return;
+        const std::string condition = text.substr(condition_start, condition_end - condition_start);
+        if (!accept(TokenKind::lparen))
+            return;
+        const std::string body = capture_until_current_call_end();
+        for (int guard = 0; guard < 100000; ++guard) {
+            auto saved = std::move(lexer_);
+            const Token saved_token = token_;
+            lexer_ = std::make_unique<Lexer>(condition);
+            next();
+            const double keep_going = expression();
+            lexer_ = std::move(saved);
+            token_ = saved_token;
+            if (keep_going == 0.0)
+                break;
+            run_inline_code(body);
+        }
     }
 
     std::string string_expression()
@@ -625,7 +1117,7 @@ private:
             }
         }
 
-        const double value = comparison();
+        const double value = bitwise_or();
         if (accept(TokenKind::question)) {
             std::string when_true = string_expression();
             std::string when_false;
@@ -640,6 +1132,7 @@ private:
     {
         const bool string_aware = callee == "gfx_drawstr" || callee == "gfx_measurestr"
             || callee == "gfx_printf" || callee == "sprintf" || callee == "strcpy";
+        const bool output_aware = callee == "gfx_measurestr" || callee == "gfx_getpixel";
         if (token_.kind == TokenKind::string_lit) {
             Arg arg;
             arg.is_text = true;
@@ -647,20 +1140,21 @@ private:
             next();
             return arg;
         }
-        if (string_aware && token_.kind == TokenKind::ident) {
+        if ((string_aware || output_aware) && token_.kind == TokenKind::ident) {
             const std::string name = token_.text;
             next();
+            const std::string symbol = variable_key(name);
             Arg arg;
-            arg.symbol = name;
-            auto str = state_.strings.find(name);
+            arg.symbol = symbol;
+            auto str = state_.strings.find(symbol);
             if (str != state_.strings.end()) {
                 arg.is_text = true;
                 arg.text = str->second;
-            } else if (!name.empty() && name[0] == '#') {
+            } else if (!symbol.empty() && symbol[0] == '#') {
                 arg.is_text = true;
-                arg.text = state_.strings[name];
+                arg.text = state_.strings[symbol];
             } else {
-                arg.number = value_of(name);
+                arg.number = value_of(symbol);
                 arg.text = format_number(arg.number, 2);
             }
             return arg;
@@ -698,7 +1192,7 @@ private:
 
     double expression()
     {
-        double value = comparison();
+        double value = bitwise_or();
         if (accept(TokenKind::question)) {
             const double when_true = expression();
             if (accept(TokenKind::colon)) {
@@ -709,16 +1203,43 @@ private:
         return value;
     }
 
+    double bitwise_or()
+    {
+        double value = bitwise_xor();
+        while (accept(TokenKind::pipe)) {
+            const auto lhs = static_cast<long long>(std::llround(value));
+            const auto rhs = static_cast<long long>(std::llround(bitwise_xor()));
+            value = static_cast<double>(lhs | rhs);
+        }
+        return value;
+    }
+
+    double bitwise_xor()
+    {
+        return bitwise_and();
+    }
+
+    double bitwise_and()
+    {
+        double value = comparison();
+        while (accept(TokenKind::amp)) {
+            const auto lhs = static_cast<long long>(std::llround(value));
+            const auto rhs = static_cast<long long>(std::llround(comparison()));
+            value = static_cast<double>(lhs & rhs);
+        }
+        return value;
+    }
+
     double comparison()
     {
-        double value = additive();
+        double value = shift();
         while (true) {
             const TokenKind op = token_.kind;
             if (op != TokenKind::less && op != TokenKind::greater && op != TokenKind::less_equal
                 && op != TokenKind::greater_equal && op != TokenKind::equal_equal && op != TokenKind::not_equal)
                 return value;
             next();
-            const double rhs = additive();
+            const double rhs = shift();
             switch (op) {
             case TokenKind::less: value = value < rhs ? 1.0 : 0.0; break;
             case TokenKind::greater: value = value > rhs ? 1.0 : 0.0; break;
@@ -729,6 +1250,19 @@ private:
             default: break;
             }
         }
+    }
+
+    double shift()
+    {
+        double value = additive();
+        while (token_.kind == TokenKind::shift_left || token_.kind == TokenKind::shift_right) {
+            const TokenKind op = token_.kind;
+            next();
+            const auto lhs = static_cast<long long>(std::llround(value));
+            const auto rhs = std::clamp(static_cast<int>(std::llround(additive())), 0, 62);
+            value = static_cast<double>(op == TokenKind::shift_left ? (lhs << rhs) : (lhs >> rhs));
+        }
+        return value;
     }
 
     double additive()
@@ -745,11 +1279,11 @@ private:
 
     double multiplicative()
     {
-        double value = unary();
+        double value = power();
         while (token_.kind == TokenKind::star || token_.kind == TokenKind::slash || token_.kind == TokenKind::percent) {
             const TokenKind op = token_.kind;
             next();
-            const double rhs = unary();
+            const double rhs = power();
             if (op == TokenKind::star)
                 value *= rhs;
             else if (op == TokenKind::slash)
@@ -760,12 +1294,24 @@ private:
         return value;
     }
 
+    double power()
+    {
+        double value = unary();
+        if (accept(TokenKind::caret))
+            value = std::pow(value, power());
+        return value;
+    }
+
     double unary()
     {
         if (accept(TokenKind::minus))
             return -unary();
         if (accept(TokenKind::plus))
             return unary();
+        if (accept(TokenKind::bang))
+            return unary() == 0.0 ? 1.0 : 0.0;
+        if (accept(TokenKind::tilde))
+            return static_cast<double>(~static_cast<long long>(std::llround(unary())));
         return primary();
     }
 
@@ -789,8 +1335,7 @@ private:
                 accept(TokenKind::rparen);
                 return function(name, args);
             }
-            auto it = state_.vars.find(name);
-            return it == state_.vars.end() ? 0.0 : it->second;
+            return value_of(variable_key(name));
         }
         if (accept(TokenKind::lparen)) {
             const double value = expression();
@@ -808,6 +1353,9 @@ private:
         };
         if (name == "min") return std::min(arg(0), arg(1));
         if (name == "max") return std::max(arg(0), arg(1));
+        if (name == "clamp") return std::clamp(arg(0), arg(1), arg(2));
+        if (name == "db2gain") return std::pow(10.0, arg(0) * 0.05);
+        if (name == "gain2db") return 20.0 * std::log10(std::max(arg(0), 1e-300));
         if (name == "abs") return std::abs(arg(0));
         if (name == "floor") return std::floor(arg(0));
         if (name == "ceil") return std::ceil(arg(0));
@@ -869,8 +1417,42 @@ private:
         } else if (name == "gfx_circle") {
             const bool filled = args.size() < 4 || arg(3) != 0.0;
             circle(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), filled);
+        } else if (name == "gfx_triangle") {
+            const bool filled = args.size() < 7 || arg(6) != 0.0;
+            triangle(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)), iround(arg(4)), iround(arg(5)), filled);
+        } else if (name == "gfx_roundrect") {
+            const bool filled = args.size() < 6 || arg(5) != 0.0;
+            round_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)), iround(arg(4)), filled);
+        } else if (name == "gfx_arc") {
+            arc(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), arg(3), arg(4));
         } else if (name == "gfx_gradrect") {
-            fill_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)));
+            grad_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)),
+                arg(4, state_.r), arg(5, state_.g), arg(6, state_.b), arg(7, state_.a),
+                arg(8), arg(9), arg(10), arg(11), arg(12), arg(13), arg(14), arg(15));
+        } else if (name == "gfx_muladdrect") {
+            muladd_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)),
+                arg(4, 1.0), arg(5, 1.0), arg(6, 1.0), arg(7, 1.0),
+                arg(8), arg(9), arg(10), arg(11));
+        } else if (name == "gfx_blit") {
+            const int image_index = static_cast<int>(std::lround(arg(0)));
+            const auto image = state_.images.find(image_index);
+            if (image != state_.images.end()) {
+                const int src_x = args.size() >= 4 ? iround(arg(3)) : 0;
+                const int src_y = args.size() >= 5 ? iround(arg(4)) : 0;
+                const int src_w = args.size() >= 6 ? iround(arg(5)) : 0;
+                const int src_h = args.size() >= 7 ? iround(arg(6)) : 0;
+                blit_image(state_, image->second, iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]), arg(1, 1.0), src_x, src_y, src_w, src_h);
+            }
+        } else if (name == "gfx_getpixel") {
+            if (call_args.size() >= 3) {
+                const auto rgb = get_pixel_rgb(state_, iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]));
+                if (!call_args[0].symbol.empty())
+                    state_.vars[call_args[0].symbol] = rgb[0];
+                if (!call_args[1].symbol.empty())
+                    state_.vars[call_args[1].symbol] = rgb[1];
+                if (!call_args[2].symbol.empty())
+                    state_.vars[call_args[2].symbol] = rgb[2];
+            }
         } else if (name == "gfx_setpixel") {
             const double old_r = state_.r;
             const double old_g = state_.g;
@@ -908,6 +1490,8 @@ private:
         } else if (name == "strcpy") {
             if (call_args.size() >= 2 && !call_args[0].symbol.empty())
                 state_.strings[call_args[0].symbol] = text_of(call_args[1]);
+        } else if (name == "ui_knob" || name == "ui_knob_disabled") {
+            draw_ui_knob(call_args, name == "ui_knob_disabled");
         } else {
             auto user = functions_.find(name);
             if (user != functions_.end())
@@ -943,6 +1527,21 @@ private:
 
         ++call_depth_;
         active_.insert(name);
+        if (simple_expression_body(fn.body)) {
+            const double result = eval_inline_expression(fn.body);
+            active_.erase(name);
+            --call_depth_;
+            for (const auto& item : old_values)
+                state_.vars[item.first] = item.second;
+            for (const std::string& item : missing)
+                state_.vars.erase(item);
+            for (const auto& item : old_strings)
+                state_.strings[item.first] = item.second;
+            for (const std::string& item : missing_strings)
+                state_.strings.erase(item);
+            sync_color_from_vars();
+            return result;
+        }
         auto saved = std::move(lexer_);
         Token saved_token = token_;
         lexer_ = std::make_unique<Lexer>(fn.body);
@@ -973,7 +1572,12 @@ private:
     double value_of(const std::string& name) const
     {
         auto it = state_.vars.find(name);
-        return it == state_.vars.end() ? 0.0 : it->second;
+        if (it != state_.vars.end())
+            return it->second;
+        if (name.rfind("ui_", 0) == 0
+            && (name.find("_db") != std::string::npos || name.find("_dbfs") != std::string::npos || name.find("lufs") != std::string::npos))
+            return -100.0;
+        return 0.0;
     }
 
     static std::string format_number(double value, int digits)
@@ -1012,6 +1616,82 @@ private:
         else
             std::snprintf(buffer, sizeof(buffer), "%s", fmt.c_str());
         return buffer;
+    }
+
+    void draw_ui_knob(const std::vector<Arg>& call_args, bool disabled)
+    {
+        const std::vector<double> args = numbers(call_args);
+        auto arg = [&](std::size_t i, double fallback = 0.0) {
+            return i < args.size() ? args[i] : fallback;
+        };
+        const int slider_index = static_cast<int>(std::lround(arg(0)));
+        const double cx = arg(1);
+        const double cy = arg(2);
+        const double radius = arg(3, 14.0);
+        const double minv = arg(4);
+        const double maxv = arg(5, 1.0);
+        const double value = function("slider", {static_cast<double>(slider_index)});
+        const double pct = std::clamp((value - minv) / std::max(0.0001, maxv - minv), 0.0, 1.0);
+        const double angle = -2.356 + pct * 4.712;
+        const int ix = iround(cx);
+        const int iy = iround(cy);
+        const int ir = iround(radius);
+
+        const double old_r = state_.r;
+        const double old_g = state_.g;
+        const double old_b = state_.b;
+        const double old_a = state_.a;
+
+        if (disabled)
+            set_color(0.09, 0.09, 0.105, 1.0);
+        else
+            set_color(state_.vars["mod_r"] * 0.15, state_.vars["mod_g"] * 0.12, state_.vars["mod_b"] * 0.16, 1.0);
+        circle(state_, ix, iy, ir, true);
+
+        if (disabled)
+            set_color(0.28, 0.30, 0.34, 0.62);
+        else
+            set_color(state_.vars["mod_r"], state_.vars["mod_g"], state_.vars["mod_b"], 0.85);
+        circle(state_, ix, iy, ir, false);
+
+        const int nx = iround(cx + (radius - 2.0) * std::sin(angle));
+        const int ny = iround(cy - (radius - 2.0) * std::cos(angle));
+        if (disabled)
+            set_color(0.38, 0.42, 0.48, 0.58);
+        else
+            set_color(state_.vars["mod_r"] * 0.5 + 0.38, state_.vars["mod_g"] * 0.25 + 0.60, state_.vars["mod_b"] * 0.15 + 0.72, 1.0);
+        line(state_, ix, iy, nx, ny);
+
+        const std::string value_text = format_knob_value(value);
+        state_.vars["gfx_texth"] = 11.0;
+        if (disabled)
+            set_color(0.46, 0.48, 0.52, 0.82);
+        else
+            set_color(0.92, 0.92, 0.94, 1.0);
+        auto size = detail::measure_text(value_text, state_.vars["gfx_texth"], font_bold_);
+        draw_text(iround(cx - size.width * 0.5), iround(cy - radius - 15.0), value_text);
+
+        const std::size_t label_index = disabled ? 6 : 7;
+        const std::string label = call_args.size() > label_index ? text_of(call_args[label_index]) : "";
+        if (!label.empty()) {
+            if (disabled)
+                set_color(0.38, 0.42, 0.48, 0.80);
+            else
+                set_color(state_.vars["mod_r"] * 0.50 + 0.32, state_.vars["mod_g"] * 0.28 + 0.36, state_.vars["mod_b"] * 0.28 + 0.38, 1.0);
+            size = detail::measure_text(label, state_.vars["gfx_texth"], font_bold_);
+            draw_text(iround(cx - size.width * 0.5), iround(cy + radius + 4.0), label);
+        }
+
+        set_color(old_r, old_g, old_b, old_a);
+    }
+
+    static std::string format_knob_value(double value)
+    {
+        if (std::abs(value) >= 100.0)
+            return format_number(value, 0);
+        if (std::abs(value) >= 10.0)
+            return format_number(value, 1);
+        return format_number(value, 2);
     }
 
     static const char* glyph(char c)
@@ -1120,6 +1800,18 @@ private:
         state_.a = state_.vars["gfx_a"];
     }
 
+    void set_color(double r, double g, double b, double a)
+    {
+        state_.r = r;
+        state_.g = g;
+        state_.b = b;
+        state_.a = a;
+        state_.vars["gfx_r"] = r;
+        state_.vars["gfx_g"] = g;
+        state_.vars["gfx_b"] = b;
+        state_.vars["gfx_a"] = a;
+    }
+
     State& state_;
     std::unique_ptr<Lexer> lexer_;
     Token token_;
@@ -1138,6 +1830,41 @@ void fill_background(Image& image, Color color)
         image.rgba[i + 2] = color.b;
         image.rgba[i + 3] = color.a;
     }
+}
+
+void sync_slider_aliases(State& state)
+{
+    for (const auto& item : state.slider_aliases) {
+        const auto slider = state.vars.find("slider" + std::to_string(item.first));
+        if (slider != state.vars.end())
+            state.vars[item.second] = slider->second;
+    }
+}
+
+void set_slider_value(State& state, int index, double value)
+{
+    if (index <= 0)
+        return;
+    state.vars["slider" + std::to_string(index)] = value;
+    auto alias = state.slider_aliases.find(index);
+    if (alias != state.slider_aliases.end())
+        state.vars[alias->second] = value;
+}
+
+void seed_meter_telemetry_defaults(State& state)
+{
+    static const char* signal_db_vars[] = {
+        "ui_input_in_db", "ui_input_out_db", "ui_input_smart_in_db", "ui_input_smart_out_db",
+        "ui_input_smart_rms_db", "ui_gate_in_db", "ui_gate_out_db", "ui_1175_in_db",
+        "ui_1175_out_db", "ui_la2_in_db", "ui_la2_out_db", "ui_mt_in_db", "ui_mt_out_db",
+        "ui_brown_in_db", "ui_brown_out_db", "ui_lim_in_db", "ui_lim_out_db", "ui_out_in_db",
+        "ui_out_out_db", "ui_out_pre_auto_dbfs", "ui_out_peak_dbfs", "ui_out_peak_bar_dbfs",
+        "ui_out_peak_max_dbfs", "ui_global_lufs_m", "ui_global_lufs_s", "ui_global_lufs_i",
+        "ui_global_rms_db", "disp_lufs_m", "disp_lufs_s", "disp_lra", "avg_lufs_disp",
+        "avg_rms_disp", "avg_out_disp", "avg_peak_disp"
+    };
+    for (const char* name : signal_db_vars)
+        state.vars[name] = -100.0;
 }
 
 } // namespace
@@ -1169,7 +1896,17 @@ RenderResult render_source(
     State state;
     state.image.width = width;
     state.image.height = height;
+    state.slider_aliases = model.slider_aliases;
     fill_background(state.image, options.background);
+    const std::filesystem::path base_path = std::filesystem::path(source_name).parent_path();
+    for (const auto& filename : model.filenames) {
+        std::filesystem::path asset_path(filename.second);
+        if (asset_path.is_relative() && !base_path.empty())
+            asset_path = base_path / asset_path;
+        Image asset = detail::load_png_file(asset_path.string());
+        if (!asset.rgba.empty())
+            state.images[filename.first] = std::move(asset);
+    }
 
     state.vars["gfx_w"] = width;
     state.vars["gfx_h"] = height;
@@ -1180,24 +1917,42 @@ RenderResult render_source(
     state.vars["srate"] = options.sample_rate;
     state.vars["pi"] = 3.14159265358979323846;
     state.vars["$pi"] = 3.14159265358979323846;
+    seed_meter_telemetry_defaults(state);
 
     for (const auto& slider : model.slider_defaults)
-        state.vars["slider" + std::to_string(slider.first)] = slider.second;
+        set_slider_value(state, slider.first, slider.second);
+    for (const auto& slider : model.slider_alias_defaults)
+        state.vars[slider.first] = slider.second;
     for (const SliderValue& slider : options.sliders) {
         if (slider.index <= 0)
             throw Error("slider index must be one-based");
-        state.vars["slider" + std::to_string(slider.index)] = slider.value;
+        set_slider_value(state, slider.index, slider.value);
     }
 
     Executor executor(state);
+    executor.register_functions(model.gfx);
     executor.run(model.init);
+    sync_slider_aliases(state);
+    executor.run(model.slider);
+    sync_slider_aliases(state);
+    if (executor.has_function("apply_profile_gfx")) {
+        for (const auto& slider : model.slider_defaults)
+            set_slider_value(state, slider.first, slider.second);
+        sync_slider_aliases(state);
+        executor.run("apply_profile_gfx(profile);");
+    }
+    for (const SliderValue& slider : options.sliders)
+        set_slider_value(state, slider.index, slider.value);
+    sync_slider_aliases(state);
+    executor.run(model.slider);
+    sync_slider_aliases(state);
     const std::uint32_t frames = std::max<std::uint32_t>(1, options.frames);
     for (std::uint32_t i = 0; i < frames; ++i)
         executor.run(model.gfx);
 
     RenderResult result;
     result.image = std::move(state.image);
-    result.warnings.push_back("approximate renderer: supports simple functions, ternaries, sliders, text, and primitive gfx; loops/images/blits/imports remain approximated or unsupported");
+    result.warnings.push_back("approximate renderer: supports simple functions, ternaries, sliders, text, loop/while, array-like slots, bitwise/logical ops, primitive gfx, and simple PNG blits; imports, rotation, gfx_blitext, and interactive/audio state remain approximated or unsupported");
     return result;
 }
 

@@ -1,0 +1,43 @@
+desc:Syntax Showcase
+
+@init
+i = 0;
+loop(12,
+  (
+    bars[i] = ((1 << (i & 1)) | (i & 3)) + ((i > 2) && (i < 9));
+    i += 1;
+  )
+);
+
+@gfx 360 180
+gfx_set(0.02, 0.03, 0.04, 1);
+gfx_gradrect(0, 0, gfx_w, gfx_h, 0.02, 0.03, 0.04, 1, 0.00008, 0.00010, 0.00012, 0, 0, 0, 0.00030, 0);
+
+i = 0;
+loop(12,
+  (
+    gfx_set(0.08 * bars[i], 0.32 + 0.08 * bars[i], 0.82, 1);
+    gfx_rect(18 + i * 18, 148 - bars[i] * 18, 12, bars[i] * 18);
+    i += 1;
+  )
+);
+
+gfx_set(0.85, 0.92, 1, 1);
+gfx_roundrect(18, 18, 112, 38, 8, 0);
+gfx_setfont(1, "Arial", 13);
+gfx_x = 28;
+gfx_y = 28;
+gfx_drawstr("LOOP ARRAY");
+
+gfx_set(1, 0.68, 0.22, 1);
+gfx_triangle(260, 22, 326, 78, 236, 110, 1);
+
+gfx_set(0.9, 1, 0.75, 1);
+gfx_arc(280, 132, 30, 0, $pi);
+
+gfx_x = 24;
+gfx_y = 136;
+gfx_getpixel(pr, pg, pb);
+gfx_set(pr, pg, pb, 1);
+gfx_rect(250, 136, 18, 18);
+gfx_muladdrect(250, 136, 18, 18, 1.2, 1.2, 1.2, 1, 0.05, 0.05, 0.05, 0);

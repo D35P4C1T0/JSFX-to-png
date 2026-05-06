@@ -12,16 +12,22 @@
 - `[x]` CLI tool `jsfx-to-png`
 - `[x]` Self-contained RGBA PNG writer
 - `[x]` JSFX source loading and section split for `@init` / `@gfx`
+- `[x]` `@slider` execution before render
 - `[x]` Slider defaults and CLI slider overrides by one-based index
 - `[x]` Basic numeric expression evaluator
 - `[x]` Primitive drawing: `gfx_set`, `gfx_rect`, `gfx_line`, `gfx_lineto`, `gfx_rectto`, `gfx_circle`, `gfx_setpixel`
+- `[~]` Extended primitives: `gfx_triangle`, `gfx_roundrect`, `gfx_arc`, `gfx_gradrect`, `gfx_muladdrect`, `gfx_getpixel`
 - `[~]` User functions
+- `[x]` Simple expression-return user functions such as `mx(px,pw) (px+pw-MXOFS;)`
 - `[~]` Simple ternary handling
 - `[~]` Text API: `gfx_setfont`, `gfx_measurestr`, `gfx_drawstr`, `gfx_drawnumber`, `gfx_printf`
 - `[x]` CoreText text renderer on macOS
 - `[~]` Tiny built-in bitmap fallback for non-macOS labels and values
 - `[~]` Basic strings: literals, string variables, simple string ternaries, `sprintf`, `strcpy`
 - `[~]` Real plugin UI structure rendering for `Pro_Voice_Chain.jsfx`
+- `[~]` Simple PNG asset loading and `gfx_blit`
+- `[x]` `Pro_Voice_Chain.jsfx` meter columns render in the right-side panel area
+- `[x]` `Pro_Voice_Chain.jsfx` knob values pull declared/profile defaults instead of rendering as `0.0`
 
 ## Target
 
@@ -43,6 +49,7 @@ Render real JSFX plugin UIs to PNG with high visual fidelity:
 
    - expressions
    - functions and locals
+   - simple expression function return values
    - strings `#buf`
    - `sprintf`, `strcpy`
    - `loop`, `while`
@@ -61,8 +68,10 @@ Render real JSFX plugin UIs to PNG with high visual fidelity:
    - `mouse_x`, `mouse_y`, `mouse_cap`, wheel vars
    - `srate`, `play_state`
    - sliders as `slider1` vars and `slider(n)` function
+   - `[x]` slider aliases synchronized after `@init` / `@slider`
+   - `[x]` missing UI meter telemetry defaults to silence instead of 0 dB
    - `@init` once
-   - `@slider` when slider overrides change
+   - `[x]` `@slider` before render
    - `@gfx` once per requested frame
 
 4. `[~]` Implement real text rendering.
@@ -97,37 +106,44 @@ Render real JSFX plugin UIs to PNG with high visual fidelity:
 6. `[ ]` Improve slider support.
 
    - parse slider names, ranges, enums
-   - CLI override by index
+   - `[~]` parse slider names, ranges, enums
+   - `[x]` CLI override by index
+   - `[x]` declared slider defaults and aliases stay synchronized after `@init` / `@slider`
+   - `[x]` GUI profile defaults can be applied before static render
    - later CLI override by slider name
    - expose GUI-side slider mutations where render-only code uses them
 
-7. `[ ]` Add loops, arrays, and bitwise support.
+7. `[~]` Add loops, arrays, and bitwise support.
 
    Required for meters and repeated UI strips:
 
-   - `loop(count, body)`
-   - `while`
-   - memory syntax like `pkh_base[i]`
-   - bitwise `&`, `|`, `~`
-   - indexed assignment/readback
+   - `[x]` `loop(count, body)`
+   - `[~]` `while`
+   - `[~]` memory syntax like `pkh_base[i]`
+   - `[x]` bitwise/logical `&`, `|`, `~`, `<<`, `>>`
+   - `[x]` EEL-style power `^`
+   - `[~]` indexed assignment/readback
 
-8. `[ ]` Fill out GFX API.
+8. `[~]` Fill out GFX API.
 
-   - `gfx_triangle`
-   - `gfx_roundrect`
-   - `gfx_arc`
-   - `gfx_gradrect`
-   - `gfx_muladdrect`
-   - `gfx_getpixel`
+   - `[~]` `gfx_triangle`
+   - `[~]` `gfx_roundrect`
+   - `[~]` `gfx_arc`
+   - `[~]` `gfx_gradrect`
+   - `[~]` `gfx_muladdrect`
+   - `[~]` `gfx_getpixel`
    - blend modes closer to REAPER/YSFX
 
-9. `[ ]` Add image/blit support.
+9. `[~]` Add image/blit support.
 
-   - `gfx_loadimg`
+   - `[ ]` `gfx_loadimg`
    - `gfx_setimgdim`
    - `gfx_getimgdim`
-   - `gfx_blit`
-   - `gfx_blitext`
+   - `[x]` parse `filename:N,path`
+   - `[x]` load PNG assets on macOS through ImageIO
+   - `[~]` simple `gfx_blit`
+   - `[ ]` rotation, offscreen buffers, and blend modes
+   - `[ ]` `gfx_blitext`
 
 10. `[ ]` Add golden image tests.
 
@@ -135,7 +151,7 @@ Render real JSFX plugin UIs to PNG with high visual fidelity:
 
     - simple text label
     - slider-rendered value
-    - loop drawing 10 meter bars
+    - `[~]` loop drawing meter bars
     - function with locals
     - `Pro_Voice_Chain.jsfx` golden PNG
 

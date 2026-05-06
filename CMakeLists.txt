@@ -7,6 +7,7 @@ option(JSFX_TO_PNG_BUILD_TESTS "Build tests" ON)
 
 add_library(jsfx_to_png
     src/jsfx_to_png.cpp
+    src/image_loader.hpp
     src/png_writer.cpp
     src/png_writer.hpp
     src/text_renderer.hpp
@@ -14,9 +15,11 @@ add_library(jsfx_to_png
 
 if(APPLE)
     enable_language(OBJCXX)
+    target_sources(jsfx_to_png PRIVATE src/image_loader_macos.mm)
     target_sources(jsfx_to_png PRIVATE src/text_renderer_macos.mm)
-    target_link_libraries(jsfx_to_png PRIVATE "-framework Foundation" "-framework CoreGraphics" "-framework CoreText")
+    target_link_libraries(jsfx_to_png PRIVATE "-framework Foundation" "-framework CoreGraphics" "-framework CoreText" "-framework ImageIO")
 else()
+    target_sources(jsfx_to_png PRIVATE src/image_loader.cpp)
     target_sources(jsfx_to_png PRIVATE src/text_renderer.cpp)
 endif()
 
