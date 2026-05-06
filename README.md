@@ -2,6 +2,8 @@
 
 Render the `@gfx` UI section of JSFX plugins to PNG from C++ or a small CLI.
 
+**Alpha software:** this project is early, incomplete, and intentionally approximate. Expect missing JSFX/EEL2 features and visual differences from REAPER.
+
 This project is a lightweight static renderer. It is useful for generating plugin thumbnails, catalog previews, documentation images, and quick visual checks without launching REAPER.
 
 It is not a full JSFX host yet. The renderer implements a practical subset of EEL2 and REAPER `gfx_*` calls, with enough behavior to draw many static plugin UIs.
