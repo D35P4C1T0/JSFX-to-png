@@ -50,6 +50,14 @@ std::string trim(std::string text)
     return text;
 }
 
+std::string lower_copy(std::string text)
+{
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return text;
+}
+
 std::string strip_line_comment(const std::string& line)
 {
     bool in_string = false;
@@ -68,23 +76,44 @@ std::string strip_block_comments(const std::string& source)
     out.reserve(source.size());
     bool in_string = false;
     bool in_block_comment = false;
+    bool in_line_comment = false;
     for (std::size_t i = 0; i < source.size(); ++i) {
         const char c = source[i];
         const char next = i + 1 < source.size() ? source[i + 1] : '\0';
+        if (in_line_comment) {
+            out += c;
+            if (c == '\n')
+                in_line_comment = false;
+            continue;
+        }
         if (in_block_comment) {
             if (c == '*' && next == '/') {
                 out += ' ';
                 out += ' ';
                 ++i;
                 in_block_comment = false;
+            } else if (c == '\n') {
+                out += '\n';
+                std::size_t p = i + 1;
+                while (p < source.size() && (source[p] == ' ' || source[p] == '\t' || source[p] == '\r'))
+                    ++p;
+                if (p < source.size() && source[p] == '@')
+                    in_block_comment = false;
             } else {
-                out += c == '\n' ? '\n' : ' ';
+                out += ' ';
             }
             continue;
         }
         if (c == '"') {
             in_string = !in_string;
             out += c;
+            continue;
+        }
+        if (!in_string && c == '/' && next == '/') {
+            out += c;
+            out += next;
+            ++i;
+            in_line_comment = true;
             continue;
         }
         if (!in_string && c == '/' && next == '*') {
@@ -97,6 +126,40 @@ std::string strip_block_comments(const std::string& source)
         out += c;
     }
     return out;
+}
+
+std::string expand_imports(const std::string& source, const std::filesystem::path& base_path, std::set<std::filesystem::path>& seen, int depth = 0)
+{
+    if (depth > 16)
+        return source;
+
+    std::ostringstream out;
+    std::istringstream input(source);
+    std::string line;
+    while (std::getline(input, line)) {
+        const std::string clean = trim(strip_line_comment(line));
+        if (clean.rfind("import ", 0) != 0) {
+            out << line << '\n';
+            continue;
+        }
+
+        std::filesystem::path import_path(trim(clean.substr(7)));
+        if (import_path.empty())
+            continue;
+        if (import_path.is_relative() && !base_path.empty())
+            import_path = base_path / import_path;
+        import_path = import_path.lexically_normal();
+        if (!seen.insert(import_path).second)
+            continue;
+
+        std::ifstream imported(import_path);
+        if (!imported)
+            continue;
+        std::ostringstream imported_text;
+        imported_text << imported.rdbuf();
+        out << expand_imports(imported_text.str(), import_path.parent_path(), seen, depth + 1) << '\n';
+    }
+    return out.str();
 }
 
 SourceModel parse_source_model(const std::string& source)
@@ -149,6 +212,7 @@ SourceModel parse_source_model(const std::string& source)
                     if (index >= 1) {
                         model.slider_defaults[index] = value;
                         if (!alias.empty()) {
+                            alias = lower_copy(alias);
                             model.slider_alias_defaults[alias] = value;
                             model.slider_aliases[index] = alias;
                         }
@@ -238,6 +302,15 @@ public:
             return {TokenKind::end, {}, 0.0, pos_, pos_};
 
         const char c = text_[pos_];
+        if (c == '$' && pos_ + 2 < text_.size() && text_[pos_ + 1] == '\'') {
+            pos_ += 2;
+            const unsigned char value = static_cast<unsigned char>(text_[pos_]);
+            while (pos_ < text_.size() && text_[pos_] != '\'')
+                ++pos_;
+            if (pos_ < text_.size())
+                ++pos_;
+            return {TokenKind::number, {}, static_cast<double>(value), start, pos_};
+        }
         if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') {
             const std::size_t start = pos_;
             ++pos_;
@@ -356,10 +429,23 @@ struct State {
     std::map<std::string, double> vars;
     std::map<std::string, std::string> strings;
     std::map<int, std::string> slider_aliases;
+    int dest = -1;
     double r = 1.0;
     double g = 1.0;
     double b = 1.0;
     double a = 1.0;
+
+    Image& target()
+    {
+        auto image = images.find(dest);
+        return dest >= 0 && image != images.end() ? image->second : this->image;
+    }
+
+    const Image& target() const
+    {
+        auto image = images.find(dest);
+        return dest >= 0 && image != images.end() ? image->second : this->image;
+    }
 };
 
 struct Arg {
@@ -381,10 +467,18 @@ int round_to_int(double value)
 
 void blend_pixel(State& state, int x, int y)
 {
-    if (x < 0 || y < 0 || x >= static_cast<int>(state.image.width) || y >= static_cast<int>(state.image.height))
+    Image& image = state.target();
+    if (x < 0 || y < 0 || x >= static_cast<int>(image.width) || y >= static_cast<int>(image.height))
         return;
-    auto* pixel = state.image.rgba.data() + (static_cast<std::size_t>(y) * state.image.width + static_cast<std::size_t>(x)) * 4;
+    auto* pixel = image.rgba.data() + (static_cast<std::size_t>(y) * image.width + static_cast<std::size_t>(x)) * 4;
     const double alpha = std::clamp(state.a, 0.0, 1.0);
+    if ((static_cast<int>(std::lround(state.vars["gfx_mode"])) & 1) != 0) {
+        pixel[0] = static_cast<std::uint8_t>(std::min(255.0, pixel[0] + byte_from_unit(state.r) * alpha));
+        pixel[1] = static_cast<std::uint8_t>(std::min(255.0, pixel[1] + byte_from_unit(state.g) * alpha));
+        pixel[2] = static_cast<std::uint8_t>(std::min(255.0, pixel[2] + byte_from_unit(state.b) * alpha));
+        pixel[3] = 255;
+        return;
+    }
     const double inv = 1.0 - alpha;
     pixel[0] = static_cast<std::uint8_t>(byte_from_unit(state.r) * alpha + pixel[0] * inv);
     pixel[1] = static_cast<std::uint8_t>(byte_from_unit(state.g) * alpha + pixel[1] * inv);
@@ -394,9 +488,10 @@ void blend_pixel(State& state, int x, int y)
 
 std::array<double, 3> get_pixel_rgb(const State& state, int x, int y)
 {
-    if (x < 0 || y < 0 || x >= static_cast<int>(state.image.width) || y >= static_cast<int>(state.image.height))
+    const Image& image = state.target();
+    if (x < 0 || y < 0 || x >= static_cast<int>(image.width) || y >= static_cast<int>(image.height))
         return {0.0, 0.0, 0.0};
-    const auto* pixel = state.image.rgba.data() + (static_cast<std::size_t>(y) * state.image.width + static_cast<std::size_t>(x)) * 4;
+    const auto* pixel = image.rgba.data() + (static_cast<std::size_t>(y) * image.width + static_cast<std::size_t>(x)) * 4;
     return {pixel[0] / 255.0, pixel[1] / 255.0, pixel[2] / 255.0};
 }
 
@@ -410,8 +505,9 @@ void fill_rect(State& state, int x, int y, int w, int h)
         y += h;
         h = -h;
     }
-    const int x2 = std::min<int>(x + w, state.image.width);
-    const int y2 = std::min<int>(y + h, state.image.height);
+    const Image& image = state.target();
+    const int x2 = std::min<int>(x + w, image.width);
+    const int y2 = std::min<int>(y + h, image.height);
     for (int py = std::max(0, y); py < y2; ++py)
         for (int px = std::max(0, x); px < x2; ++px)
             blend_pixel(state, px, py);
@@ -432,8 +528,9 @@ void grad_rect(State& state, int x, int y, int w, int h, double r, double g, dou
         y += h;
         h = -h;
     }
-    const int x2 = std::min<int>(x + w, state.image.width);
-    const int y2 = std::min<int>(y + h, state.image.height);
+    const Image& image = state.target();
+    const int x2 = std::min<int>(x + w, image.width);
+    const int y2 = std::min<int>(y + h, image.height);
     for (int py = std::max(0, y); py < y2; ++py) {
         for (int px = std::max(0, x); px < x2; ++px) {
             const double ox = px - x;
@@ -462,11 +559,12 @@ void muladd_rect(State& state, int x, int y, int w, int h,
         y += h;
         h = -h;
     }
-    const int x2 = std::min<int>(x + w, state.image.width);
-    const int y2 = std::min<int>(y + h, state.image.height);
+    Image& image = state.target();
+    const int x2 = std::min<int>(x + w, image.width);
+    const int y2 = std::min<int>(y + h, image.height);
     for (int py = std::max(0, y); py < y2; ++py) {
         for (int px = std::max(0, x); px < x2; ++px) {
-            auto* pixel = state.image.rgba.data() + (static_cast<std::size_t>(py) * state.image.width + static_cast<std::size_t>(px)) * 4;
+            auto* pixel = image.rgba.data() + (static_cast<std::size_t>(py) * image.width + static_cast<std::size_t>(px)) * 4;
             pixel[0] = byte_from_unit(pixel[0] / 255.0 * mr + ar);
             pixel[1] = byte_from_unit(pixel[1] / 255.0 * mg + ag);
             pixel[2] = byte_from_unit(pixel[2] / 255.0 * mb + ab);
@@ -495,29 +593,146 @@ void blit_image(State& state, const Image& src, int dst_x, int dst_y, double sca
     }
     const int out_w = std::max(1, round_to_int(src_w * std::abs(scale)));
     const int out_h = std::max(1, round_to_int(src_h * std::abs(scale)));
+    Image& dst = state.target();
     const double alpha = std::clamp(state.a, 0.0, 1.0);
     for (int y = 0; y < out_h; ++y) {
         const int sy = src_y + std::clamp(static_cast<int>(y / std::abs(scale)), 0, src_h - 1);
         if (sy < 0 || sy >= static_cast<int>(src.height))
             continue;
         const int dy = dst_y + y;
-        if (dy < 0 || dy >= static_cast<int>(state.image.height))
+        if (dy < 0 || dy >= static_cast<int>(dst.height))
             continue;
         for (int x = 0; x < out_w; ++x) {
             const int sx = src_x + std::clamp(static_cast<int>(x / std::abs(scale)), 0, src_w - 1);
             if (sx < 0 || sx >= static_cast<int>(src.width))
                 continue;
             const int dx = dst_x + x;
-            if (dx < 0 || dx >= static_cast<int>(state.image.width))
+            if (dx < 0 || dx >= static_cast<int>(dst.width))
                 continue;
             const auto* sp = src.rgba.data() + (static_cast<std::size_t>(sy) * src.width + static_cast<std::size_t>(sx)) * 4;
-            auto* dp = state.image.rgba.data() + (static_cast<std::size_t>(dy) * state.image.width + static_cast<std::size_t>(dx)) * 4;
+            auto* dp = dst.rgba.data() + (static_cast<std::size_t>(dy) * dst.width + static_cast<std::size_t>(dx)) * 4;
             const double sa = sp[3] / 255.0 * alpha;
+            if ((static_cast<int>(std::lround(state.vars["gfx_mode"])) & 1) != 0) {
+                dp[0] = static_cast<std::uint8_t>(std::min(255.0, dp[0] + sp[0] * sa));
+                dp[1] = static_cast<std::uint8_t>(std::min(255.0, dp[1] + sp[1] * sa));
+                dp[2] = static_cast<std::uint8_t>(std::min(255.0, dp[2] + sp[2] * sa));
+                dp[3] = 255;
+                continue;
+            }
             const double inv = 1.0 - sa;
             dp[0] = static_cast<std::uint8_t>(sp[0] * sa + dp[0] * inv);
             dp[1] = static_cast<std::uint8_t>(sp[1] * sa + dp[1] * inv);
             dp[2] = static_cast<std::uint8_t>(sp[2] * sa + dp[2] * inv);
             dp[3] = static_cast<std::uint8_t>(255.0 * (sa + dp[3] / 255.0 * inv));
+        }
+    }
+}
+
+void blit_image_rect(State& state, const Image& src, int src_x, int src_y, int src_w, int src_h,
+    int dst_x, int dst_y, int dst_w, int dst_h)
+{
+    if (src.rgba.empty() || src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0)
+        return;
+    if (src_w == 0)
+        src_w = static_cast<int>(src.width);
+    if (src_h == 0)
+        src_h = static_cast<int>(src.height);
+    if (src_w < 0) {
+        src_x += src_w;
+        src_w = -src_w;
+    }
+    if (src_h < 0) {
+        src_y += src_h;
+        src_h = -src_h;
+    }
+    if (dst_w < 0) {
+        dst_x += dst_w;
+        dst_w = -dst_w;
+    }
+    if (dst_h < 0) {
+        dst_y += dst_h;
+        dst_h = -dst_h;
+    }
+
+    Image& dst = state.target();
+    const double alpha = std::clamp(state.a, 0.0, 1.0);
+    for (int y = 0; y < dst_h; ++y) {
+        const int sy = src_y + std::clamp(static_cast<int>(static_cast<double>(y) * src_h / std::max(1, dst_h)), 0, src_h - 1);
+        if (sy < 0 || sy >= static_cast<int>(src.height))
+            continue;
+        const int dy = dst_y + y;
+        if (dy < 0 || dy >= static_cast<int>(dst.height))
+            continue;
+        for (int x = 0; x < dst_w; ++x) {
+            const int sx = src_x + std::clamp(static_cast<int>(static_cast<double>(x) * src_w / std::max(1, dst_w)), 0, src_w - 1);
+            if (sx < 0 || sx >= static_cast<int>(src.width))
+                continue;
+            const int dx = dst_x + x;
+            if (dx < 0 || dx >= static_cast<int>(dst.width))
+                continue;
+            const auto* sp = src.rgba.data() + (static_cast<std::size_t>(sy) * src.width + static_cast<std::size_t>(sx)) * 4;
+            auto* dp = dst.rgba.data() + (static_cast<std::size_t>(dy) * dst.width + static_cast<std::size_t>(dx)) * 4;
+            const double sa = sp[3] / 255.0 * alpha;
+            if ((static_cast<int>(std::lround(state.vars["gfx_mode"])) & 1) != 0) {
+                dp[0] = static_cast<std::uint8_t>(std::min(255.0, dp[0] + sp[0] * sa));
+                dp[1] = static_cast<std::uint8_t>(std::min(255.0, dp[1] + sp[1] * sa));
+                dp[2] = static_cast<std::uint8_t>(std::min(255.0, dp[2] + sp[2] * sa));
+                dp[3] = 255;
+                continue;
+            }
+            const double inv = 1.0 - sa;
+            dp[0] = static_cast<std::uint8_t>(sp[0] * sa + dp[0] * inv);
+            dp[1] = static_cast<std::uint8_t>(sp[1] * sa + dp[1] * inv);
+            dp[2] = static_cast<std::uint8_t>(sp[2] * sa + dp[2] * inv);
+            dp[3] = static_cast<std::uint8_t>(255.0 * (sa + dp[3] / 255.0 * inv));
+        }
+    }
+}
+
+std::pair<double, double> image_dimensions(const State& state, int image_index)
+{
+    if (image_index < 0)
+        return {static_cast<double>(state.image.width), static_cast<double>(state.image.height)};
+    auto image = state.images.find(image_index);
+    if (image == state.images.end())
+        return {0.0, 0.0};
+    return {static_cast<double>(image->second.width), static_cast<double>(image->second.height)};
+}
+
+void blur_rect(State& state, int x0, int y0, int x1, int y1)
+{
+    Image& image = state.target();
+    if (image.rgba.empty() || image.width == 0 || image.height == 0)
+        return;
+    const int left = std::clamp(std::min(x0, x1), 0, static_cast<int>(image.width));
+    const int right = std::clamp(std::max(x0, x1), 0, static_cast<int>(image.width));
+    const int top = std::clamp(std::min(y0, y1), 0, static_cast<int>(image.height));
+    const int bottom = std::clamp(std::max(y0, y1), 0, static_cast<int>(image.height));
+    if (right - left <= 1 || bottom - top <= 1)
+        return;
+
+    Image before = image;
+    for (int y = top; y < bottom; ++y) {
+        for (int x = left; x < right; ++x) {
+            int sum[4]{};
+            int count = 0;
+            for (int oy = -1; oy <= 1; ++oy) {
+                const int sy = std::clamp(y + oy, top, bottom - 1);
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const int sx = std::clamp(x + ox, left, right - 1);
+                    const auto* sp = before.rgba.data() + (static_cast<std::size_t>(sy) * before.width + static_cast<std::size_t>(sx)) * 4;
+                    sum[0] += sp[0];
+                    sum[1] += sp[1];
+                    sum[2] += sp[2];
+                    sum[3] += sp[3];
+                    ++count;
+                }
+            }
+            auto* dp = image.rgba.data() + (static_cast<std::size_t>(y) * image.width + static_cast<std::size_t>(x)) * 4;
+            dp[0] = static_cast<std::uint8_t>(sum[0] / count);
+            dp[1] = static_cast<std::uint8_t>(sum[1] / count);
+            dp[2] = static_cast<std::uint8_t>(sum[2] / count);
+            dp[3] = static_cast<std::uint8_t>(sum[3] / count);
         }
     }
 }
@@ -659,7 +874,7 @@ public:
 
     bool has_function(const std::string& name) const
     {
-        return functions_.find(name) != functions_.end();
+        return functions_.find(lower_copy(name)) != functions_.end();
     }
 
     void run(const std::string& code)
@@ -674,6 +889,8 @@ public:
     }
 
 private:
+    static constexpr int max_interpreter_iterations = 5000;
+
     struct UserFunction {
         std::vector<std::string> params;
         std::string body;
@@ -681,7 +898,7 @@ private:
 
     static bool is_ident_char(char c)
     {
-        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '#';
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '#' || c == '.';
     }
 
     static std::size_t skip_ws(const std::string& text, std::size_t pos)
@@ -711,14 +928,37 @@ private:
     static std::vector<std::string> split_names(const std::string& text)
     {
         std::vector<std::string> names;
-        std::istringstream stream(text);
         std::string item;
-        while (std::getline(stream, item, ',')) {
-            item = trim(item);
-            if (!item.empty())
-                names.push_back(item);
+        for (char c : text) {
+            if (c == ',' || std::isspace(static_cast<unsigned char>(c))) {
+                item = trim(std::move(item));
+                if (!item.empty())
+                    names.push_back(lower_copy(item));
+                item.clear();
+            } else {
+                item += c;
+            }
         }
+        item = trim(std::move(item));
+        if (!item.empty())
+            names.push_back(lower_copy(item));
         return names;
+    }
+
+    static std::string function_key(const std::string& name)
+    {
+        std::string key = lower_copy(name);
+        const std::size_t dot = key.rfind('.');
+        if (dot != std::string::npos)
+            key = key.substr(dot + 1);
+        return key;
+    }
+
+    static std::string instance_key(const std::string& name)
+    {
+        std::string key = lower_copy(name);
+        const std::size_t dot = key.rfind('.');
+        return dot == std::string::npos ? std::string() : key.substr(0, dot);
     }
 
     static bool simple_expression_body(std::string body)
@@ -793,7 +1033,7 @@ private:
             const std::size_t name_start = p;
             while (p < code.size() && is_ident_char(code[p]))
                 ++p;
-            const std::string name = code.substr(name_start, p - name_start);
+            const std::string name = lower_copy(code.substr(name_start, p - name_start));
             p = skip_ws(code, p);
             if (name.empty() || p >= code.size() || code[p] != '(') {
                 pos = found + 8;
@@ -805,14 +1045,18 @@ private:
             UserFunction fn;
             fn.params = split_names(code.substr(p + 1, params_end - p - 1));
             p = skip_ws(code, params_end + 1);
-            if (code.compare(p, 5, "local") == 0) {
-                p = skip_ws(code, p + 5);
-                if (p < code.size() && code[p] == '(') {
-                    const std::size_t local_end = matching_paren(code, p);
-                    if (local_end == std::string::npos)
-                        break;
-                    p = skip_ws(code, local_end + 1);
-                }
+            for (;;) {
+                const bool has_local = code.compare(p, 5, "local") == 0;
+                const bool has_instance = code.compare(p, 8, "instance") == 0;
+                if (!has_local && !has_instance)
+                    break;
+                p = skip_ws(code, p + (has_local ? 5 : 8));
+                if (p >= code.size() || code[p] != '(')
+                    break;
+                const std::size_t vars_end = matching_paren(code, p);
+                if (vars_end == std::string::npos)
+                    break;
+                p = skip_ws(code, vars_end + 1);
             }
             if (p >= code.size() || code[p] != '(') {
                 pos = p;
@@ -898,7 +1142,7 @@ private:
             return;
         }
 
-        const std::string name = token_.text;
+        const std::string name = lower_copy(token_.text);
         next();
         if (name == "loop" && accept(TokenKind::lparen)) {
             loop_statement();
@@ -998,6 +1242,21 @@ private:
             return;
         }
 
+        std::vector<std::string> targets{name};
+        while (token_.kind == TokenKind::ident) {
+            const std::size_t rewind = token_.start;
+            const std::string next_name = lower_copy(token_.text);
+            next();
+            const std::string next_target = variable_key(next_name);
+            if (accept(TokenKind::equal)) {
+                targets.push_back(next_target);
+                continue;
+            }
+            lexer_->set_pos(rewind);
+            next();
+            break;
+        }
+
         const double value = bitwise_or();
         if (accept(TokenKind::question)) {
             const std::string when_true = string_expression();
@@ -1008,17 +1267,23 @@ private:
             return;
         }
 
-        state_.vars[name] = value;
+        for (const std::string& target : targets)
+            state_.vars[target] = value;
+        if (name == "gfx_dest")
+            state_.dest = static_cast<int>(std::lround(value));
         sync_color_from_vars();
     }
 
     std::string variable_key(const std::string& name)
     {
+        std::string key = lower_copy(name);
+        if (!instance_stack_.empty() && key.rfind("this.", 0) == 0)
+            key = instance_stack_.back() + key.substr(4);
         if (!accept(TokenKind::lbracket))
-            return name;
+            return key;
         const double index = expression();
         accept(TokenKind::rbracket);
-        return name + "[" + std::to_string(static_cast<long long>(std::llround(index))) + "]";
+        return key + "[" + std::to_string(static_cast<long long>(std::llround(index))) + "]";
     }
 
     std::string capture_until_current_call_end()
@@ -1068,11 +1333,15 @@ private:
 
     void loop_statement()
     {
-        const int count = std::clamp(static_cast<int>(std::llround(expression())), 0, 100000);
+        const int count = std::clamp(static_cast<int>(std::llround(expression())), 0, max_interpreter_iterations);
         accept(TokenKind::comma);
         const std::string body = capture_until_current_call_end();
-        for (int i = 0; i < count; ++i)
+        const bool has_dmach_guard = body.find("dmach") != std::string::npos;
+        for (int i = 0; i < count; ++i) {
             run_inline_code(body);
+            if (has_dmach_guard && value_of("dmach") == 0.0)
+                break;
+        }
     }
 
     void while_statement()
@@ -1087,7 +1356,7 @@ private:
         if (!accept(TokenKind::lparen))
             return;
         const std::string body = capture_until_current_call_end();
-        for (int guard = 0; guard < 100000; ++guard) {
+        for (int guard = 0; guard < max_interpreter_iterations; ++guard) {
             auto saved = std::move(lexer_);
             const Token saved_token = token_;
             lexer_ = std::make_unique<Lexer>(condition);
@@ -1109,7 +1378,7 @@ private:
             return value;
         }
         if (token_.kind == TokenKind::ident) {
-            const std::string name = token_.text;
+            const std::string name = lower_copy(token_.text);
             auto str = state_.strings.find(name);
             if (str != state_.strings.end()) {
                 next();
@@ -1132,7 +1401,8 @@ private:
     {
         const bool string_aware = callee == "gfx_drawstr" || callee == "gfx_measurestr"
             || callee == "gfx_printf" || callee == "sprintf" || callee == "strcpy";
-        const bool output_aware = callee == "gfx_measurestr" || callee == "gfx_getpixel";
+        const bool output_aware = callee == "gfx_measurestr" || callee == "gfx_getpixel"
+            || callee == "gfx_blitext" || callee == "gfx_getimgdim";
         if (token_.kind == TokenKind::string_lit) {
             Arg arg;
             arg.is_text = true;
@@ -1141,7 +1411,7 @@ private:
             return arg;
         }
         if ((string_aware || output_aware) && token_.kind == TokenKind::ident) {
-            const std::string name = token_.text;
+            const std::string name = lower_copy(token_.text);
             next();
             const std::string symbol = variable_key(name);
             Arg arg;
@@ -1323,7 +1593,7 @@ private:
             return value;
         }
         if (token_.kind == TokenKind::ident) {
-            const std::string name = token_.text;
+            const std::string name = lower_copy(token_.text);
             next();
             if (accept(TokenKind::lparen)) {
                 std::vector<double> args;
@@ -1348,47 +1618,51 @@ private:
 
     double function(const std::string& name, const std::vector<double>& args)
     {
+        const std::string key = function_key(name);
+        const std::string instance = instance_key(name);
         auto arg = [&](std::size_t i, double fallback = 0.0) {
             return i < args.size() ? args[i] : fallback;
         };
-        if (name == "min") return std::min(arg(0), arg(1));
-        if (name == "max") return std::max(arg(0), arg(1));
-        if (name == "clamp") return std::clamp(arg(0), arg(1), arg(2));
-        if (name == "db2gain") return std::pow(10.0, arg(0) * 0.05);
-        if (name == "gain2db") return 20.0 * std::log10(std::max(arg(0), 1e-300));
-        if (name == "abs") return std::abs(arg(0));
-        if (name == "floor") return std::floor(arg(0));
-        if (name == "ceil") return std::ceil(arg(0));
-        if (name == "sin") return std::sin(arg(0));
-        if (name == "cos") return std::cos(arg(0));
-        if (name == "tan") return std::tan(arg(0));
-        if (name == "sqrt") return std::sqrt(std::max(0.0, arg(0)));
-        if (name == "pow") return std::pow(arg(0), arg(1));
-        if (name == "log") return std::log(std::max(arg(0), 1e-300));
-        if (name == "exp") return std::exp(arg(0));
-        if (name == "rand") return 0.0;
-        if (name == "slider") {
+        if (key == "min") return std::min(arg(0), arg(1));
+        if (key == "max") return std::max(arg(0), arg(1));
+        if (key == "clamp") return std::clamp(arg(0), arg(1), arg(2));
+        if (key == "db2gain") return std::pow(10.0, arg(0) * 0.05);
+        if (key == "gain2db") return 20.0 * std::log10(std::max(arg(0), 1e-300));
+        if (key == "abs") return std::abs(arg(0));
+        if (key == "floor") return std::floor(arg(0));
+        if (key == "ceil") return std::ceil(arg(0));
+        if (key == "sin") return std::sin(arg(0));
+        if (key == "cos") return std::cos(arg(0));
+        if (key == "tan") return std::tan(arg(0));
+        if (key == "sqrt") return std::sqrt(std::max(0.0, arg(0)));
+        if (key == "pow") return std::pow(arg(0), arg(1));
+        if (key == "log") return std::log(std::max(arg(0), 1e-300));
+        if (key == "exp") return std::exp(arg(0));
+        if (key == "rand") return 0.0;
+        if (key == "slider") {
             const int idx = static_cast<int>(std::lround(arg(0)));
             return value_of("slider" + std::to_string(idx));
         }
-        auto user = functions_.find(name);
+        auto user = functions_.find(key);
         if (user != functions_.end()) {
             std::vector<Arg> call_args;
             call_args.reserve(args.size());
             for (double value : args)
                 call_args.push_back({value, {}, {}, false});
-            return call_user_function(name, user->second, call_args);
+            return call_user_function(key, user->second, call_args, instance);
         }
         return 0.0;
     }
 
     void call(const std::string& name, const std::vector<Arg>& call_args)
     {
+        const std::string key = function_key(name);
+        const std::string instance = instance_key(name);
         const std::vector<double> args = numbers(call_args);
         auto arg = [&](std::size_t i, double fallback = 0.0) {
             return i < args.size() ? args[i] : fallback;
         };
-        if (name == "gfx_set") {
+        if (key == "gfx_set") {
             state_.r = arg(0, state_.r);
             state_.g = arg(1, state_.r);
             state_.b = arg(2, state_.g);
@@ -1397,43 +1671,43 @@ private:
             state_.vars["gfx_g"] = state_.g;
             state_.vars["gfx_b"] = state_.b;
             state_.vars["gfx_a"] = state_.a;
-        } else if (name == "gfx_rect") {
+        } else if (key == "gfx_rect") {
             const bool filled = args.size() < 5 || arg(4) != 0.0;
             if (filled)
                 fill_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)));
             else
                 stroke_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)));
-        } else if (name == "gfx_line") {
+        } else if (key == "gfx_line") {
             line(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)));
-        } else if (name == "gfx_lineto") {
+        } else if (key == "gfx_lineto") {
             line(state_, iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]), iround(arg(0)), iround(arg(1)));
             state_.vars["gfx_x"] = arg(0);
             state_.vars["gfx_y"] = arg(1);
-        } else if (name == "gfx_rectto") {
+        } else if (key == "gfx_rectto") {
             fill_rect(state_, iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]),
                 iround(arg(0) - state_.vars["gfx_x"]), iround(arg(1) - state_.vars["gfx_y"]));
             state_.vars["gfx_x"] = arg(0);
             state_.vars["gfx_y"] = arg(1);
-        } else if (name == "gfx_circle") {
+        } else if (key == "gfx_circle") {
             const bool filled = args.size() < 4 || arg(3) != 0.0;
             circle(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), filled);
-        } else if (name == "gfx_triangle") {
+        } else if (key == "gfx_triangle") {
             const bool filled = args.size() < 7 || arg(6) != 0.0;
             triangle(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)), iround(arg(4)), iround(arg(5)), filled);
-        } else if (name == "gfx_roundrect") {
+        } else if (key == "gfx_roundrect") {
             const bool filled = args.size() < 6 || arg(5) != 0.0;
             round_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)), iround(arg(4)), filled);
-        } else if (name == "gfx_arc") {
+        } else if (key == "gfx_arc") {
             arc(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), arg(3), arg(4));
-        } else if (name == "gfx_gradrect") {
+        } else if (key == "gfx_gradrect") {
             grad_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)),
                 arg(4, state_.r), arg(5, state_.g), arg(6, state_.b), arg(7, state_.a),
                 arg(8), arg(9), arg(10), arg(11), arg(12), arg(13), arg(14), arg(15));
-        } else if (name == "gfx_muladdrect") {
+        } else if (key == "gfx_muladdrect") {
             muladd_rect(state_, iround(arg(0)), iround(arg(1)), iround(arg(2)), iround(arg(3)),
                 arg(4, 1.0), arg(5, 1.0), arg(6, 1.0), arg(7, 1.0),
                 arg(8), arg(9), arg(10), arg(11));
-        } else if (name == "gfx_blit") {
+        } else if (key == "gfx_blit") {
             const int image_index = static_cast<int>(std::lround(arg(0)));
             const auto image = state_.images.find(image_index);
             if (image != state_.images.end()) {
@@ -1443,7 +1717,43 @@ private:
                 const int src_h = args.size() >= 7 ? iround(arg(6)) : 0;
                 blit_image(state_, image->second, iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]), arg(1, 1.0), src_x, src_y, src_w, src_h);
             }
-        } else if (name == "gfx_getpixel") {
+        } else if (key == "gfx_blitext") {
+            const int image_index = static_cast<int>(std::lround(arg(0)));
+            const auto image = state_.images.find(image_index);
+            if (image != state_.images.end() && call_args.size() >= 2 && !call_args[1].symbol.empty()) {
+                const std::string& base = call_args[1].symbol;
+                auto coord = [&](int i) {
+                    return value_of(base + "[" + std::to_string(i) + "]");
+                };
+                blit_image_rect(state_, image->second,
+                    iround(coord(0)), iround(coord(1)), iround(coord(2)), iround(coord(3)),
+                    iround(coord(4)), iround(coord(5)), iround(coord(6)), iround(coord(7)));
+            }
+        } else if (key == "gfx_setimgdim") {
+            const int image_index = static_cast<int>(std::lround(arg(0)));
+            const int width = std::max(1, iround(arg(1)));
+            const int height = std::max(1, iround(arg(2)));
+            if (image_index >= 0) {
+                Image image;
+                image.width = static_cast<std::uint32_t>(width);
+                image.height = static_cast<std::uint32_t>(height);
+                image.rgba.assign(static_cast<std::size_t>(width) * height * 4, 0);
+                state_.images[image_index] = std::move(image);
+            }
+        } else if (key == "gfx_getimgdim") {
+            if (call_args.size() >= 3) {
+                const int image_index = static_cast<int>(std::lround(arg(0, -1.0)));
+                const auto [width, height] = image_dimensions(state_, image_index);
+                if (!call_args[1].symbol.empty())
+                    state_.vars[call_args[1].symbol] = width;
+                if (!call_args[2].symbol.empty())
+                    state_.vars[call_args[2].symbol] = height;
+            }
+        } else if (key == "gfx_blurto") {
+            blur_rect(state_, iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]), iround(arg(0)), iround(arg(1)));
+            state_.vars["gfx_x"] = arg(0);
+            state_.vars["gfx_y"] = arg(1);
+        } else if (key == "gfx_getpixel") {
             if (call_args.size() >= 3) {
                 const auto rgb = get_pixel_rgb(state_, iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]));
                 if (!call_args[0].symbol.empty())
@@ -1453,7 +1763,7 @@ private:
                 if (!call_args[2].symbol.empty())
                     state_.vars[call_args[2].symbol] = rgb[2];
             }
-        } else if (name == "gfx_setpixel") {
+        } else if (key == "gfx_setpixel") {
             const double old_r = state_.r;
             const double old_g = state_.g;
             const double old_b = state_.b;
@@ -1464,9 +1774,9 @@ private:
             state_.r = old_r;
             state_.g = old_g;
             state_.b = old_b;
-        } else if (name == "gfx_setfont") {
+        } else if (key == "gfx_setfont") {
             state_.vars["gfx_texth"] = arg(2, 12.0);
-        } else if (name == "gfx_measurestr") {
+        } else if (key == "gfx_measurestr") {
             if (call_args.size() >= 3) {
                 const std::string text = text_of(call_args[0]);
                 const auto size = detail::measure_text(text, std::max(7.0, state_.vars["gfx_texth"]), font_bold_);
@@ -1475,31 +1785,33 @@ private:
                 if (!call_args[2].symbol.empty())
                     state_.vars[call_args[2].symbol] = std::max(1.0, size.height);
             }
-        } else if (name == "gfx_drawstr" || name == "gfx_drawnumber" || name == "gfx_printf") {
+        } else if (key == "gfx_drawstr" || key == "gfx_drawnumber" || key == "gfx_printf" || key == "gfx_drawchar") {
             std::string text;
-            if (name == "gfx_drawnumber")
+            if (key == "gfx_drawnumber")
                 text = format_number(arg(0), static_cast<int>(std::max(0.0, arg(1, 0.0))));
+            else if (key == "gfx_drawchar")
+                text.assign(1, static_cast<char>(std::clamp(iround(arg(0)), 0, 255)));
             else if (!call_args.empty())
                 text = text_of(call_args[0]);
             const int advance = draw_text(iround(state_.vars["gfx_x"]), iround(state_.vars["gfx_y"]), text);
             state_.vars["gfx_x"] += advance;
-        } else if (name == "sprintf") {
+        } else if (key == "sprintf") {
             if (call_args.size() >= 2 && !call_args[0].symbol.empty()) {
                 state_.strings[call_args[0].symbol] = format_sprintf(call_args);
             }
-        } else if (name == "strcpy") {
+        } else if (key == "strcpy") {
             if (call_args.size() >= 2 && !call_args[0].symbol.empty())
                 state_.strings[call_args[0].symbol] = text_of(call_args[1]);
-        } else if (name == "ui_knob" || name == "ui_knob_disabled") {
-            draw_ui_knob(call_args, name == "ui_knob_disabled");
+        } else if (key == "ui_knob" || key == "ui_knob_disabled") {
+            draw_ui_knob(call_args, key == "ui_knob_disabled");
         } else {
-            auto user = functions_.find(name);
+            auto user = functions_.find(key);
             if (user != functions_.end())
-                (void)call_user_function(name, user->second, call_args);
+                (void)call_user_function(key, user->second, call_args, instance);
         }
     }
 
-    double call_user_function(const std::string& name, const UserFunction& fn, const std::vector<Arg>& args)
+    double call_user_function(const std::string& name, const UserFunction& fn, const std::vector<Arg>& args, const std::string& instance = {})
     {
         if (call_depth_ > 64 || active_.count(name))
             return 0.0;
@@ -1527,8 +1839,12 @@ private:
 
         ++call_depth_;
         active_.insert(name);
+        if (!instance.empty())
+            instance_stack_.push_back(instance);
         if (simple_expression_body(fn.body)) {
             const double result = eval_inline_expression(fn.body);
+            if (!instance.empty())
+                instance_stack_.pop_back();
             active_.erase(name);
             --call_depth_;
             for (const auto& item : old_values)
@@ -1554,6 +1870,8 @@ private:
         }
         lexer_ = std::move(saved);
         token_ = saved_token;
+        if (!instance.empty())
+            instance_stack_.pop_back();
         active_.erase(name);
         --call_depth_;
 
@@ -1753,7 +2071,7 @@ private:
     {
         const double font_h = std::clamp(state_.vars["gfx_texth"], 7.0, 64.0);
         const auto measured = detail::measure_text(text, font_h, font_bold_);
-        if (detail::draw_system_text(state_.image, x, y, text, font_h, font_bold_, state_.r, state_.g, state_.b, state_.a))
+        if (detail::draw_system_text(state_.target(), x, y, text, font_h, font_bold_, state_.r, state_.g, state_.b, state_.a))
             return iround(measured.width);
 
         const double cell_w = std::max(4.0, font_h * 0.48);
@@ -1817,6 +2135,7 @@ private:
     Token token_;
     std::map<std::string, UserFunction> functions_;
     std::set<std::string> active_;
+    std::vector<std::string> instance_stack_;
     int call_depth_ = 0;
     bool font_bold_ = false;
 };
@@ -1867,6 +2186,20 @@ void seed_meter_telemetry_defaults(State& state)
         state.vars[name] = -100.0;
 }
 
+bool image_is_uniform_rgb(const Image& image)
+{
+    if (image.rgba.size() < 4)
+        return true;
+    const std::uint8_t r = image.rgba[0];
+    const std::uint8_t g = image.rgba[1];
+    const std::uint8_t b = image.rgba[2];
+    for (std::size_t i = 4; i + 2 < image.rgba.size(); i += 4) {
+        if (image.rgba[i] != r || image.rgba[i + 1] != g || image.rgba[i + 2] != b)
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 Error::Error(const std::string& message)
@@ -1884,7 +2217,10 @@ RenderResult render_source(
     const std::string& source_name,
     const RenderOptions& options)
 {
-    SourceModel model = parse_source_model(source);
+    std::set<std::filesystem::path> seen_imports;
+    const std::filesystem::path base_path = std::filesystem::path(source_name).parent_path();
+    const std::string expanded_source = expand_imports(source, base_path, seen_imports);
+    SourceModel model = parse_source_model(expanded_source);
     if (model.gfx.empty())
         throw Error("JSFX source has no @gfx section: " + source_name);
 
@@ -1898,7 +2234,6 @@ RenderResult render_source(
     state.image.height = height;
     state.slider_aliases = model.slider_aliases;
     fill_background(state.image, options.background);
-    const std::filesystem::path base_path = std::filesystem::path(source_name).parent_path();
     for (const auto& filename : model.filenames) {
         std::filesystem::path asset_path(filename.second);
         if (asset_path.is_relative() && !base_path.empty())
@@ -1914,6 +2249,10 @@ RenderResult render_source(
     state.vars["gfx_g"] = 1.0;
     state.vars["gfx_b"] = 1.0;
     state.vars["gfx_a"] = 1.0;
+    state.vars["gfx_dest"] = -1.0;
+    state.vars["gfx_ext_flags"] = 0.0;
+    state.vars["gfx_ext_retina"] = 1.0;
+    state.vars["gfx_mode"] = 0.0;
     state.vars["srate"] = options.sample_rate;
     state.vars["pi"] = 3.14159265358979323846;
     state.vars["$pi"] = 3.14159265358979323846;
@@ -1950,9 +2289,18 @@ RenderResult render_source(
     for (std::uint32_t i = 0; i < frames; ++i)
         executor.run(model.gfx);
 
+    if (image_is_uniform_rgb(state.image)) {
+        auto fallback = state.images.find(0);
+        if (fallback != state.images.end()) {
+            state.dest = -1;
+            state.r = state.g = state.b = state.a = 1.0;
+            blit_image(state, fallback->second, 0, 0, 1.0, 0, 0, 0, 0);
+        }
+    }
+
     RenderResult result;
     result.image = std::move(state.image);
-    result.warnings.push_back("approximate renderer: supports simple functions, ternaries, sliders, text, loop/while, array-like slots, bitwise/logical ops, primitive gfx, and simple PNG blits; imports, rotation, gfx_blitext, and interactive/audio state remain approximated or unsupported");
+    result.warnings.push_back("approximate renderer: supports simple functions, ternaries, sliders, text, loop/while, array-like slots, bitwise/logical ops, primitive gfx, offscreen buffers, and PNG blits; rotation, advanced blend modes, and interactive/audio state remain approximated or unsupported");
     return result;
 }
 

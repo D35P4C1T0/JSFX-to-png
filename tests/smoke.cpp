@@ -160,6 +160,111 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    const auto star_line_comment = jsfx_to_png::render_source(
+        "desc:StarLineComment\n"
+        "//************************************ banner comment *****************\n"
+        "@gfx 40 20\n"
+        "gfx_set(1,1,1,1); gfx_rect(0,0,gfx_w,gfx_h);\n",
+        "star-line-comment-fixture",
+        text_options);
+    if (star_line_comment.image.rgba[0] < 200) {
+        std::cerr << "star line comment fixture failed\n";
+        return 1;
+    }
+
+    const auto instance_method = jsfx_to_png::render_source(
+        "desc:InstanceMethod\n@init\n"
+        "function config(value_) instance (xIn)(this.xIn=value_;); KInGain.config(9);\n"
+        "@gfx 80 20\n"
+        "gfx_set(1,1,1,1); gfx_rect(0,0,kingain.xin*4,gfx_h);\n",
+        "instance-method-fixture",
+        text_options);
+    if (instance_method.image.rgba[(30 * 4)] < 200 || instance_method.image.rgba[(45 * 4)] > 20) {
+        std::cerr << "instance method fixture failed\n";
+        return 1;
+    }
+
+    const auto whitespace_params = jsfx_to_png::render_source(
+        "desc:WhitespaceParams\n@init\n"
+        "function sum(a b)(a+b;); v=sum(4,5);\n"
+        "@gfx 80 20\n"
+        "gfx_set(1,1,1,1); gfx_rect(0,0,v*4,gfx_h);\n",
+        "whitespace-params-fixture",
+        text_options);
+    if (whitespace_params.image.rgba[(30 * 4)] < 200 || whitespace_params.image.rgba[(45 * 4)] > 20) {
+        std::cerr << "whitespace params fixture failed\n";
+        return 1;
+    }
+
+    const auto offscreen_blit = jsfx_to_png::render_source(
+        "desc:OffscreenBlit\n@gfx 50 20\n"
+        "gfx_setimgdim(127,20,20); gfx_dest=127; gfx_set(1,1,1,1); gfx_rect(0,0,20,20);"
+        "gfx_dest=-1; gfx_set(0,0,0,1); gfx_rect(0,0,gfx_w,gfx_h); gfx_x=10; gfx_y=0; gfx_blit(127,1,0);\n",
+        "offscreen-blit-fixture",
+        text_options);
+    if (offscreen_blit.image.rgba[(5 * 4)] > 20 || offscreen_blit.image.rgba[(15 * 4)] < 200) {
+        std::cerr << "offscreen blit fixture failed\n";
+        return 1;
+    }
+
+    const auto blitext = jsfx_to_png::render_source(
+        "desc:BlitExt\n@gfx 60 30\n"
+        "gfx_setimgdim(3,20,20); gfx_dest=3; gfx_set(1,1,1,1); gfx_rect(0,0,20,20);"
+        "gfx_dest=-1; gfx_set(0,0,0,1); gfx_rect(0,0,gfx_w,gfx_h);"
+        "coords[0]=0; coords[1]=0; coords[2]=20; coords[3]=20; coords[4]=10; coords[5]=5; coords[6]=40; coords[7]=20;"
+        "gfx_blitext(3, coords, 0);\n",
+        "blitext-fixture",
+        text_options);
+    if (blitext.image.rgba[(2 * 4)] > 20 || blitext.image.rgba[((10 * blitext.image.width + 20) * 4)] < 200) {
+        std::cerr << "gfx_blitext fixture failed\n";
+        return 1;
+    }
+
+    const auto additive_mode = jsfx_to_png::render_source(
+        "desc:AdditiveMode\n@gfx 20 20\n"
+        "gfx_set(0.4,0,0,1); gfx_rect(0,0,gfx_w,gfx_h); gfx_mode=1; gfx_set(0.4,0,0,1); gfx_rect(0,0,gfx_w,gfx_h);\n",
+        "additive-mode-fixture",
+        text_options);
+    if (additive_mode.image.rgba[0] < 180) {
+        std::cerr << "additive mode fixture failed\n";
+        return 1;
+    }
+
+    const auto getimgdim = jsfx_to_png::render_source(
+        "desc:GetImgDim\n@gfx 80 30\n"
+        "gfx_setimgdim(11,30,12); gfx_getimgdim(11,w,h); gfx_set(1,1,1,1); gfx_rect(0,0,w,h);\n",
+        "getimgdim-fixture",
+        text_options);
+    if (getimgdim.image.rgba[((8 * getimgdim.image.width + 20) * 4)] < 200
+        || getimgdim.image.rgba[((20 * getimgdim.image.width + 20) * 4)] > 20) {
+        std::cerr << "gfx_getimgdim fixture failed\n";
+        return 1;
+    }
+
+    const auto blurto = jsfx_to_png::render_source(
+        "desc:BlurTo\n@gfx 30 10\n"
+        "gfx_set(0,0,0,1); gfx_rect(0,0,gfx_w,gfx_h); gfx_set(1,1,1,1); gfx_rect(0,0,4,gfx_h);"
+        "gfx_x=0; gfx_y=0; gfx_blurto(12,10);\n",
+        "blurto-fixture",
+        text_options);
+    if (blurto.image.rgba[(4 * 4)] < 20 || blurto.image.rgba[(16 * 4)] > 20) {
+        std::cerr << "gfx_blurto fixture failed\n";
+        return 1;
+    }
+
+    const auto drawchar = jsfx_to_png::render_source(
+        "desc:DrawChar\n@gfx 80 24\n"
+        "gfx_setfont(1,\"Arial\",14); gfx_set(1,1,1,1); gfx_x=2; gfx_y=2; gfx_drawchar($'d'); gfx_drawchar($'B');\n",
+        "drawchar-fixture",
+        text_options);
+    std::uint64_t drawchar_sum = 0;
+    for (std::uint8_t byte : drawchar.image.rgba)
+        drawchar_sum += byte;
+    if (drawchar_sum == 0) {
+        std::cerr << "gfx_drawchar fixture failed\n";
+        return 1;
+    }
+
     const auto grouped_branch = jsfx_to_png::render_source(
         "desc:GroupedBranch\n@gfx 80 20\n"
         "v=1; v==1 ? (x=40; w=20;) : (x=0; w=10;); gfx_set(1,1,1,1); gfx_rect(x,0,w,gfx_h);\n",

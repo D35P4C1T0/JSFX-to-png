@@ -19,7 +19,7 @@ It is not a full JSFX host yet. The renderer implements a practical subset of EE
 - Common drawing primitives: rectangles, lines, circles, triangles, arcs, rounded rectangles, gradients, pixel read/write, and mul/add rectangles
 - Text drawing via CoreText on macOS, with a tiny fallback renderer on other platforms
 - Basic string support for labels and formatted values
-- Simple `filename:N,path` PNG asset loading and `gfx_blit` sprite drawing
+- Simple `filename:N,path` PNG asset loading, `gfx_blit`/`gfx_blitext` sprite drawing, offscreen buffers, image dimensions, and blur rectangles
 
 ## Build
 
@@ -84,14 +84,14 @@ Supported or partially supported:
 - `gfx_set`, `gfx_rect`, `gfx_line`, `gfx_lineto`, `gfx_rectto`
 - `gfx_circle`, `gfx_triangle`, `gfx_roundrect`, `gfx_arc`
 - `gfx_gradrect`, `gfx_muladdrect`, `gfx_getpixel`, `gfx_setpixel`
-- `gfx_setfont`, `gfx_measurestr`, `gfx_drawstr`, `gfx_drawnumber`, `gfx_printf`
-- `filename:N,path` PNG assets and simple `gfx_blit`
+- `gfx_setfont`, `gfx_measurestr`, `gfx_drawstr`, `gfx_drawnumber`, `gfx_drawchar`, `gfx_printf`
+- `filename:N,path` PNG assets, simple `gfx_blit`, `gfx_blitext`, `gfx_dest`/`gfx_setimgdim` offscreen buffers, `gfx_getimgdim`, and `gfx_blurto`
 
 Known limitations:
 
 - no full EEL2 runtime yet
-- imports are skipped rather than executed
-- `gfx_blitext`, rotation, blend modes, offscreen image buffers, and `gfx_loadimg` are incomplete
+- imports are expanded for static rendering, but runtime side effects remain approximate
+- rotation, blend modes, and `gfx_loadimg` are incomplete
 - mouse interaction and audio processing are not simulated
 - cross-platform font fidelity is basic outside macOS
 - output aims for useful static previews, not pixel-perfect REAPER compatibility
